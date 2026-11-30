@@ -92,6 +92,7 @@ matrix lines up with summary statistics whose effect allele is `allele2`.
 | `--in-files FILE` | master file |
 | `--write-text` | write the text matrix (column `ld`) |
 | `--write-bcor` | write a BCOR v1.1 file (column `bcor`) |
+| `--write-freq` | also write the LD sample's allele frequencies (column `freq`, or the LD or BCOR file's name + `.freq`) |
 | `--compression ultra-low\|low\|medium\|high` | BCOR value size: 1, 2, 4 or 8 bytes (default medium) |
 | `--precision D` | significant digits in the text output, 1 to 15 (default 6) |
 | `--n-threads N` | default 1; output is identical for any N |
@@ -117,6 +118,13 @@ the plain text. `zcat`, R (`data.table::fread`, `read.table`, `gzfile`) and Pyth
 
 **BCOR.** The strict lower triangle as fixed-size integers, `floor((r + 1) * 2^(8b-2))` for `b`
 bytes per value, plus the SNP list. This is the format FINEMAP reads.
+
+**Allele frequencies** (`--write-freq`). One line per Z-file SNP, in Z-file order, with the header
+`rsid allele1 allele2 allele2_freq allele2_var`. `allele2_freq` is the mean allele2 dosage / 2 and
+`allele2_var` the dosage variance, both over the samples with a value: the same sums as the
+correlations, so they describe exactly the sample the LD comes from. A SNP without any value gets
+`NA`. Conditional analysis with fastCOND reads this file (`--ld-freq`) to drop SNPs whose GWAS and
+LD-sample frequencies disagree, and to take each SNP's variance from the LD sample.
 
 Sizes and write times for a 4,000-SNP region (16 million values), one thread:
 

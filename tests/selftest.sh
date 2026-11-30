@@ -56,6 +56,14 @@ for k in avx2 scalar; do
   done
 done
 
+echo "== allele frequencies (--write-freq: LD file name + .freq)"
+for spec in "ex_small 255" "ex_miss 255" "ex_edge 255" "ex_b16 65535" "ex_impflip 255" "ex_hardm 255"; do
+  read -r n den <<< "$spec"
+  rm -f $n.ld.freq
+  "$NEW" --in-files $n.master --write-text --write-freq --n-threads 2 >/dev/null 2>$W/err.txt || { bad "$n --write-freq: $(cat $W/err.txt)"; continue; }
+  if out=$(python3 "$HERE/freq_check.py" $W/$n $W/$n.ld.freq $den); then ok "$n --write-freq: $out"; else echo "$out"; bad "$n --write-freq"; fi
+done
+
 echo "== gzip text output (ld file name ending in .gz)"
 sed -e "s#;$W/ex_small.ld;#;$W/ex_small_gz.ld.gz;#" ex_small.master > ex_small_gz.master
 for th in 1 4; do

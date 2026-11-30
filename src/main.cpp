@@ -28,6 +28,8 @@ static void usage() {
          "                  PLINK 2: z;pgen;pvar;psam;[incl;]ld|bcor;n_samples\n"
          "--write-text    write SNP correlations to text file (column 'ld'; gzipped if the name ends in .gz)\n"
          "--write-bcor    write SNP correlations to BCOR v1.1 file (column 'bcor')\n"
+         "--write-freq    also write the LD sample's allele frequencies: rsid allele1 allele2 allele2_freq allele2_var\n"
+         "                (column 'freq' of the master file, or the LD/BCOR file's name + '.freq')\n"
          "--n-threads     number of threads (default 1)\n"
          "--compression   BCOR value size: ultra-low|low|medium|high (default medium)\n"
          "--sample-miss   missing-rate threshold in [0,1] (default 0.1)\n"
@@ -64,6 +66,7 @@ static Opts parse_args(int argc, char** argv) {
         else if (a == "--in-files") o.in_files = need(i);
         else if (a == "--write-text") o.write_text = true;
         else if (a == "--write-bcor") o.write_bcor = true;
+        else if (a == "--write-freq") o.write_freq = true;
         else if (a == "--stats") o.stats = true;
         else if (a == "--n-threads") o.n_threads = std::max(1, (int)num(a, need(i)));
         else if (a == "--compression") o.compression = need(i);
@@ -184,6 +187,12 @@ int main(int argc, char** argv) {
         if (o.write_text) write_text(get("ld"), *R, st, nt, o.precision);
         if (o.write_bcor) write_bcor(get("bcor"), *R, snps, st, (uint32_t)src->n_samples(), o.compression, nt);
         info("Writing correlations", "done! (" + std::to_string(secs(t)) + " s)");
+        if (o.write_freq) {
+            auto it = c.find("freq");
+            const string ffn = it != c.end() && !it->second.empty() ? it->second : (o.write_text ? get("ld") : get("bcor")) + ".freq";
+            write_freq(ffn, snps, st, src->n_samples());
+            info("Allele frequencies", ffn);
+        }
         info("Dataset run time", std::to_string(secs(t_ds)) + " s");
     }
     printf("\n- Run time              : %.3f s\n\n", secs(T0));

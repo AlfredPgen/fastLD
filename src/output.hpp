@@ -99,3 +99,6 @@ void write_text(const string& fn, const LDMatrix& R, const vector<SnpStats>& st,
 void write_bcor(const string& fn, const LDMatrix& R, const vector<Snp>& snps, const vector<SnpStats>& st,
                 uint32_t n_samples, const string& comp, int nt);
 char* fmt_g(char* p, char* end, double v);
+// --write-freq: per Z-file SNP, the allele2 frequency (mean dosage / 2) and the dosage variance over the samples with a
+// value, from the same exact sums as the correlations: "rsid allele1 allele2 allele2_freq allele2_var"
+void write_freq(const string& fn, const vector<Snp>& snps, const vector<SnpStats>& st, size_t n_samples);

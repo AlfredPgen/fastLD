@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#define FASTLD_VERSION "1.0.0"
+#define FASTLD_VERSION "1.1.0"
 
 using std::string;
 using std::vector;
@@ -29,6 +29,7 @@ string trim_cr(string s);
 struct Opts {
     string in_files, compression = "medium", dataset, format;
     bool write_text = false, write_bcor = false, stats = false;
+    bool write_freq = false;        // --write-freq: the LD sample's allele2 frequency and dosage variance per SNP
     int n_threads = 1;
     int precision = 6;              // significant digits of --write-text
     double sample_miss = 0.1;

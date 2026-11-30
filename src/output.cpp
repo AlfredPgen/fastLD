@@ -90,6 +90,26 @@ char* fmt_g(char* p, char* end, double v) {
     return std::to_chars(p, end, v, std::chars_format::general, 6).ptr;
 }
 
+// Allele frequencies of the LD sample. sx and sxx are the exact integer sums of k = (count of Z allele2) * den over the
+// samples with a value (the sums the correlations use), so: freq = sx / (2 den n_obs), var = (n_obs sxx - sx^2) /
+// (n_obs den)^2. A SNP without any value gets NA.
+void write_freq(const string& fn, const vector<Snp>& snps, const vector<SnpStats>& st, size_t n_samples) {
+    if (st.size() != snps.size()) die("internal: " + std::to_string(st.size()) + " SNP statistics for " + std::to_string(snps.size()) + " SNPs");
+    FILE* f = fopen(fn.c_str(), "wb");
+    if (!f) die("cannot write '" + fn + "'");
+    fputs("rsid allele1 allele2 allele2_freq allele2_var\n", f);
+    for (size_t j = 0; j < snps.size(); j++) {
+        const SnpStats& s = st[j];
+        fprintf(f, "%s %s %s ", snps[j].rsid.c_str(), snps[j].a1.c_str(), snps[j].a2.c_str());
+        const size_t nobs = n_samples - std::min<size_t>(s.n_miss, n_samples);
+        if (nobs == 0 || s.den == 0) { fputs("NA NA\n", f); continue; }
+        const __int128 ssn = (__int128)nobs * s.sxx - (__int128)s.sx * s.sx;   // n_obs * sum (k - mean)^2, exact
+        const double nd = double(nobs) * double(s.den);
+        fprintf(f, "%.8g %.8g\n", double(s.sx) / (2.0 * nd), double(ssn) / (nd * nd));
+    }
+    if (fclose(f) != 0) die("cannot write '" + fn + "'");
+}
+
 // Text output. A file name ending in ".gz" gives gzip output: every row is one gzip member
 // (rows are compressed in parallel; concatenated members are a valid gzip file for zcat, R's
 // gzfile() and data.table::fread, Python's gzip, ...).
