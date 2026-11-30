@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#define FASTLD_VERSION "1.1.0"
+#define FASTLD_VERSION "1.1.1"
 
 using std::string;
 using std::vector;
