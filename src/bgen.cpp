@@ -31,12 +31,13 @@ static void pread_all(int fd, void* buf, size_t n, uint64_t off, const string& f
 // sums over observed samples (sx, sxx), the missing count and the counts of k == 0 / k == 2den.
 // Returns non-zero if some observed probability is not 0 or den. Branch-free so it vectorises;
 // cloned for x86-64-v4 / AVX2 with run-time dispatch (the binary itself needs only x86-64-v2).
-struct Emit8 { int64_t sx, sxx; uint32_t nm, c0, c2, bad; };
+struct Emit8 { int64_t sx, sxx, pv; uint32_t nm, c0, c2, bad; };
 __attribute__((target_clones("arch=x86-64-v4", "avx2", "default")))
 static Emit8 emit8_all(const uint8_t* __restrict pr, const uint8_t* __restrict ploidy, size_t n, int32_t twice, int32_t ca,
                        int32_t den, int32_t* __restrict k, uint8_t* __restrict m) {
     uint32_t bad = 0, nm = 0, c0 = 0, c2 = 0;
-    int64_t sx = 0, sxx = 0;
+    int64_t sx = 0, sxx = 0, pv = 0;
+    const int32_t ph = ca == 1;                          // phased: a, b are the two haplotypes' allele1 probabilities
     for (size_t i = 0; i < n; i++) {
         const int32_t a = pr[2 * i], b = pr[2 * i + 1];
         const int32_t mi = ploidy[i] >> 7;
@@ -46,11 +47,14 @@ static Emit8 emit8_all(const uint8_t* __restrict pr, const uint8_t* __restrict p
         m[i] = (uint8_t)mi;
         nm += (uint32_t)mi;
         sx += x; sxx += x * x;                           // x <= 2*255: x*x fits int32
+        // the sample's posterior genotype variance (den^2 units; <= 4 * 255^2, fits int32)
+        const int32_t vu = den * (2 * twice - 4 * a - 3 * b) - x * x, vp = a * (den - a) + b * (den - b);
+        pv += (ph ? vp : vu) & keep;
         c0 += (uint32_t)((x == 0) & (keep != 0));
         c2 += (uint32_t)(x == twice);
         bad |= (uint32_t)((((a != 0) & (a != den)) | ((b != 0) & (b != den))) & keep);
     }
-    return {sx, sxx, nm, c0, c2, bad};
+    return {sx, sxx, pv, nm, c0, c2, bad};
 }
 
 struct BgenCtx {
@@ -181,24 +185,36 @@ void BgenSource::decode(size_t j, Var& v, ThreadCtx* tctx) const {
     const bool all = incl.empty();
     const uint32_t* inc = incl.data();
     uint32_t bad = 0;  // OR of "probability not in {0, den}" over observed samples
+    // each observed sample's posterior genotype variance, den^2 units (IMPUTE's info): unphased
+    // den (4den - 4P(11) - 3P(12)) - k^2, phased h1 (den - h1) + h2 (den - h2); exact in int64 per sample
+    const int64_t D64 = (int64_t)den;
+    auto post_var = [&](int64_t a, int64_t b, int64_t x) {
+        return ca == 1 ? a * (D64 - a) + b * (D64 - b) : D64 * (4 * D64 - 4 * a - 3 * b) - x * x;
+    };
+    double pv = 0;
     if (B == 8) {
         const int32_t dd = (int32_t)den;
         if (all) {
             const Emit8 r = emit8_all(pr, ploidy, n, twice, ca, dd, kk, mm);
             bad = r.bad;
             v.sx = r.sx; v.sxx = r.sxx; v.n_miss = r.nm; v.c0 = r.c0; v.c2 = r.c2; v.sums_done = true;
+            pv = double(r.pv);
         } else {
+            int64_t pv8 = 0;
             for (size_t o = 0; o < n; o++) {
                 size_t i = inc[o];
                 int32_t a = pr[2 * i], b = pr[2 * i + 1];
                 uint8_t mi = ploidy[i] >> 7;
                 kk[o] = mi ? 0 : twice - ca * a - b;
                 mm[o] = mi;
+                if (!mi) pv8 += post_var(a, b, kk[o]);
                 bad |= mi ? 0u : (uint32_t)(((a != 0) & (a != dd)) | ((b != 0) & (b != dd)));
             }
+            pv = double(pv8);
         }
     } else if (B == 16) {
         const int32_t dd = (int32_t)den;
+        int64_t pv16 = 0;   // <= 4 * 65535^2 per sample: below 2^63 for any realistic sample count
         for (size_t o = 0; o < n; o++) {
             size_t i = all ? o : inc[o];
             uint16_t a16, b16; memcpy(&a16, pr + 4 * i, 2); memcpy(&b16, pr + 4 * i + 2, 2);
@@ -206,8 +222,10 @@ void BgenSource::decode(size_t j, Var& v, ThreadCtx* tctx) const {
             uint8_t mi = ploidy[i] >> 7;
             kk[o] = mi ? 0 : twice - ca * a - b;
             mm[o] = mi;
+            if (!mi) pv16 += post_var(a, b, kk[o]);
             bad |= mi ? 0u : (uint32_t)(((a != 0) & (a != dd)) | ((b != 0) & (b != dd)));
         }
+        pv = double(pv16);
     } else {
         const uint64_t mask = (uint64_t(1) << B) - 1;
         auto rd = [&](uint64_t bit) {
@@ -221,9 +239,11 @@ void BgenSource::decode(size_t j, Var& v, ThreadCtx* tctx) const {
             uint8_t mi = ploidy[i] >> 7;
             kk[o] = mi ? 0 : twice - ca * a - b;
             mm[o] = mi;
+            if (!mi) pv += double(post_var(a, b, kk[o]));   // up to 23 bits: summed in double
             bad |= mi ? 0u : (uint32_t)(((a != 0) & (a != (int32_t)den)) | ((b != 0) & (b != (int32_t)den)));
         }
     }
+    v.pv = pv; v.pv_known = true;
     if (!(B == 8 && all)) v.sums_done = false;
     v.den = den; v.bits = B; v.hard = (bad == 0);
     const double tp2 = g_prof ? now_s() : 0;

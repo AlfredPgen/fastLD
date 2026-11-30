@@ -48,6 +48,8 @@ exact_case ex_dmiss 2000 300 11 -- MISSALL=0.002
 exact_case ex_imiss 2000 300 12 -- PROFILE=imputed MISSALL=0.002
 exact_case ex_prec 1000 200 1 --precision 10 --
 exact_case ex_hardgcd 2000 300 17 -- PROFILE=hardgcd FLIP=0.3
+exact_case ex_phased 1500 200 21 -- PHASED=1 PROFILE=imputed FLIP=0.3 MISSALL=0.01
+exact_case ex_phased16 1500 120 22 -- PHASED=1 BITS=16
 echo "-- non-default kernels"
 for k in avx2 scalar; do
   for n in ex_hardm ex_impflip ex_dmiss ex_hard16; do
@@ -57,11 +59,21 @@ for k in avx2 scalar; do
 done
 
 echo "== allele frequencies (--write-freq: LD file name + .freq)"
-for spec in "ex_small 255" "ex_miss 255" "ex_edge 255" "ex_b16 65535" "ex_impflip 255" "ex_hardm 255"; do
+for spec in "ex_small 255" "ex_miss 255" "ex_edge 255" "ex_b16 65535" "ex_impflip 255" "ex_hardm 255" "ex_imiss 255" "ex_phased 255" "ex_phased16 65535"; do
   read -r n den <<< "$spec"
   rm -f $n.ld.freq
   "$NEW" --in-files $n.master --write-text --write-freq --n-threads 2 >/dev/null 2>$W/err.txt || { bad "$n --write-freq: $(cat $W/err.txt)"; continue; }
   if out=$(python3 "$HERE/freq_check.py" $W/$n $W/$n.ld.freq $den); then ok "$n --write-freq: $out"; else echo "$out"; bad "$n --write-freq"; fi
+done
+# a sample subset (incl: the first 1,000 of 2,000 people), as in a GWAS of part of a cohort
+for spec in "ex_imiss 255" "ex_phased16 65535"; do
+  read -r n den <<< "$spec"
+  awk 'NR > 2 && NR <= 1002 { print $1 }' $n.sample > ${n}_sub.incl
+  printf 'z;bgen;bgi;sample;incl;ld;n_samples\n%s.z;%s.bgen;%s.bgen.bgi;%s.sample;%s_sub.incl;%s_sub.ld;1000\n' \
+    "$W/$n" "$W/$n" "$W/$n" "$W/$n" "$W/$n" "$W/$n" > ${n}_sub.master
+  rm -f ${n}_sub.ld.freq
+  "$NEW" --in-files ${n}_sub.master --write-text --write-freq --n-threads 2 >/dev/null 2>$W/err.txt || { bad "${n}_sub --write-freq: $(cat $W/err.txt)"; continue; }
+  if out=$(python3 "$HERE/freq_check.py" $W/$n $W/${n}_sub.ld.freq $den 1000); then ok "${n} first 1,000 samples --write-freq: $out"; else echo "$out"; bad "${n}_sub --write-freq"; fi
 done
 
 echo "== gzip text output (ld file name ending in .gz)"

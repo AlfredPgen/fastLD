@@ -39,6 +39,7 @@ static size_t env_size(const char* name, size_t def) {
 static void set_stats(const Var& v, size_t n, double sample_miss, SnpStats& s) {
     s.sx = v.sx; s.sxx = v.sxx; s.n_miss = v.n_miss; s.den = v.den; s.bits = v.bits;
     s.hard = v.hard; s.hard_d = v.hard_d;
+    s.pv = v.pv; s.pv_known = v.pv_known;
     const size_t nobs = n - v.n_miss;
     __int128 ssn = (__int128)nobs * v.sxx - (__int128)v.sx * v.sx;  // = nobs * sum (k - mean)^2, exact
     s.mono = nobs == 0 || ssn <= 0;

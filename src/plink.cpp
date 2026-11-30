@@ -101,6 +101,7 @@ static void var_from_counts(Var& v, const uint8_t* g, size_t n, bool flip) {
         v.miss[i] = m;
     }
     v.den = 255; v.bits = 8; v.hard = true; v.sums_done = false;
+    v.pv = 0; v.pv_known = true;   // hard calls: no genotype uncertainty, info 1
     finish_var(v);
 }
 
@@ -149,6 +150,7 @@ static void var_from_packed(Var& v, const uint8_t* raw, size_t N, const ByteLut&
     }
     v.sx = sx; v.sxx = sxx; v.n_miss = nm; v.c0 = c0; v.c2 = c2; v.sums_done = true;
     v.den = 255; v.bits = 8; v.hard = true;
+    v.pv = 0; v.pv_known = true;   // hard calls: no genotype uncertainty, info 1
     finish_var(v);
 }
 
@@ -317,6 +319,7 @@ public:
             v.k[o] = m ? 0 : k; v.miss[o] = m;
         }
         v.den = 16384; v.bits = 15; v.hard = hard; v.sums_done = false;
+        v.pv = 0; v.pv_known = hard;   // dosages carry no probabilities: info only for hard calls (1)
         finish_var(v);
     }
 };

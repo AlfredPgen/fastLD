@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#define FASTLD_VERSION "1.1.1"
+#define FASTLD_VERSION "1.2.0"
 
 using std::string;
 using std::vector;
@@ -29,7 +29,7 @@ string trim_cr(string s);
 struct Opts {
     string in_files, compression = "medium", dataset, format;
     bool write_text = false, write_bcor = false, stats = false;
-    bool write_freq = false;        // --write-freq: the LD sample's allele2 frequency and dosage variance per SNP
+    bool write_freq = false;        // --write-freq: the LD sample's allele2 frequency, dosage variance and info score per SNP
     int n_threads = 1;
     int precision = 6;              // significant digits of --write-text
     double sample_miss = 0.1;
@@ -60,6 +60,11 @@ struct Var {
     uint32_t hard_d = 0;            // >0: all observed k in {0, d, 2d} (exact hard-call scale)
     uint32_t c0 = 0, c2 = 0;        // observed values equal to 0 / to 2*den
     bool sums_done = false;         // decoder already filled sx, sxx, n_miss, c0, c2
+    // IMPUTE's info score: the sum over observed samples of each sample's posterior genotype variance, in den^2 units
+    // (unphased: den (4den - 4P(11) - 3P(12)) - k^2; phased: h1 (den - h1) + h2 (den - h2)); 0 for hard calls. Every
+    // decoder sets both; pv_known is false where the source has no probabilities (PLINK 2 dosages)
+    double pv = 0;
+    bool pv_known = false;
 };
 
 // Per-SNP summary kept for the whole run
@@ -71,6 +76,8 @@ struct SnpStats {
     uint8_t bits = 0;
     bool na = false, mono = false, hard = false;
     bool flip = false;              // minor allele = allele1 (mean numerator above den)
+    double pv = 0;                  // Var::pv, for the info score of --write-freq
+    bool pv_known = false;
 };
 
 // A genotype source (BGEN, bed, pgen) with the Z-file SNPs matched and samples selected.

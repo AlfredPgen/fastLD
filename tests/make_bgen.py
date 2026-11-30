@@ -20,10 +20,14 @@ environment:
   DUPPREV=j,...     SNP j is an exact copy of SNP j-1 (r = 1)
   NEGPREV=j,...     SNP j mirrors SNP j-1 (P(AA) <-> P(BB), r = -1)
   NPY=1             force writing PREFIX.k.npy / PREFIX.miss.npy (default: only when M <= 300)
+  PHASED=1          phased layout: per sample the two haplotypes' allele1 probabilities (onehot of the haplotype's
+                    allele, with the profile's noise: dense Beta(1,9) toward U(0,1), imputed Beta(1,19) toward 1-maf)
 
 Genotypes: two haplotypes per sample from an AR(1) latent Gaussian along the chromosome
 (rho = 0.95), thresholded at the MAF quantile; g = number of allele2 copies.
-PREFIX.k.npy: int64 (N, M) dosage numerators k = 2*(2^B-1) - 2*P(AA) - P(AB) (0 where missing);
+PREFIX.k.npy: int64 (N, M) dosage numerators k = 2*(2^B-1) - 2*P(AA) - P(AB) (phased: 2*(2^B-1) - h1 - h2;
+0 where missing); PREFIX.pv.npy: int64 (N, M) each sample's posterior genotype variance in (2^B-1)^2 units
+(den (4den - 4P(AA) - 3P(AB)) - k^2, phased h1 (den - h1) + h2 (den - h2); 0 where missing), for IMPUTE's info;
 PREFIX.miss.npy: bool (N, M) missing mask.  Streaming in SNP chunks (memory ~ 64*N).
 """
 import os, sys, struct, zlib, sqlite3, numpy as np
@@ -40,7 +44,9 @@ MONO = {int(x) for x in os.environ.get("MONO", "").split(",") if x}
 DUPPREV = {int(x) for x in os.environ.get("DUPPREV", "").split(",") if x}
 NEGPREV = {int(x) for x in os.environ.get("NEGPREV", "").split(",") if x}
 SAVE_NPY = M <= 300 or os.environ.get("NPY") == "1"
+PHASED = os.environ.get("PHASED") == "1"
 assert PROFILE in ("dense", "imputed", "hardcall", "hardgcd"), PROFILE
+assert not (PHASED and (PROFILE == "hardgcd" or MONO or DUPPREV or NEGPREV)), "PHASED with hardgcd/MONO/DUPPREV/NEGPREV"
 
 rho = 0.95
 if PROFILE == "imputed":
@@ -54,13 +60,23 @@ flipmask = rng.random(M) < FLIP if FLIP > 0 else np.zeros(M, bool)
 CH = 64
 state = [rng.standard_normal(N), rng.standard_normal(N)]
 def next_chunk(j0, j1):
-    m = j1 - j0; G = np.zeros((m, N), np.int8)
+    m = j1 - j0; H = np.zeros((m, N, 2), np.int8)
     for h in range(2):
         z = state[h]
         for t in range(m):
             if j0 + t > 0: z = rho * z + rng.standard_normal(N) * np.sqrt(1 - rho**2)
-            G[t] += z < thr[j0 + t]
+            H[t, :, h] = z < thr[j0 + t]
         state[h] = z
+    G = H.sum(-1).astype(np.int8)
+    if PHASED:   # per haplotype: (P(allele1), P(allele2)); the last axis is quantised like a genotype's
+        q = 1.0 - H.astype(float)
+        if PROFILE == "dense":
+            eps = rng.beta(1, 9, (m, 1, 1)); q = (1 - eps) * q + eps * rng.random((m, N, 2))
+        elif PROFILE == "imputed":
+            e = rng.beta(1, 19, (m, N, 2)); q = (1 - e) * q + e * (1 - maf[j0:j1, None, None])
+        fm = flipmask[j0:j1]
+        if fm.any(): q[fm] = 1 - q[fm]
+        return np.stack([q, 1 - q], -1)
     P = np.zeros((m, N, 3)); np.put_along_axis(P, G[..., None].astype(int), 1.0, axis=2)
     if PROFILE == "dense":
         eps = rng.beta(1, 9, (m, 1, 1))
@@ -97,7 +113,7 @@ db.execute("CREATE TABLE Variant (chromosome TEXT, position INT, rsid TEXT, numb
 pos = np.sort(rng.choice(np.arange(1_000_000, 1_000_000 + 50 * M), M, replace=False))
 rows, zl = [], ["rsid chromosome position allele1 allele2"]
 if SAVE_NPY:
-    Kall = np.zeros((N, M), np.int64); Mall = np.zeros((N, M), bool)
+    Kall = np.zeros((N, M), np.int64); Mall = np.zeros((N, M), bool); PVall = np.zeros((N, M), np.int64)
 with open(pre + ".bgen", "wb") as f:
     f.write(struct.pack("<I", off)); f.write(hdr); f.write(sblock)
     for j in range(M):
@@ -107,7 +123,8 @@ with open(pre + ".bgen", "wb") as f:
         v = struct.pack("<H", len(rs)) + rs.encode() + struct.pack("<H", len(rs)) + rs.encode()
         v += struct.pack("<H", 2) + b"01" + struct.pack("<IH", int(pos[j]), 2)
         v += struct.pack("<I", 1) + a1.encode() + struct.pack("<I", 1) + a2.encode()
-        ploid = np.full(N, 2, np.uint8); qq = Q[j - j0][:, :2].copy()      # P(AA), P(AG)
+        ploid = np.full(N, 2, np.uint8)
+        qq = (Q[j - j0][:, :, 0] if PHASED else Q[j - j0][:, :2]).copy()   # phased: P(A) of each haplotype; else P(AA), P(AG)
         mm = np.zeros(N, bool)
         if MISS > 0: mm |= rng.random(N) < (MISS if j % 7 else 0.15)
         if MISSALL > 0: mm |= rng.random(N) < MISSALL
@@ -118,9 +135,13 @@ with open(pre + ".bgen", "wb") as f:
         ploid[mm] |= 0x80; qq[mm] = 0
         prev_q, prev_m = qq.copy(), mm.copy()
         if SAVE_NPY:
-            k = 2 * DEN - 2 * qq[:, 0].astype(np.int64) - qq[:, 1].astype(np.int64)
-            k[mm] = 0; Kall[:, j] = k; Mall[:, j] = mm
-        body = struct.pack("<IHBB", N, 2, 2, 2) + ploid.tobytes() + struct.pack("<BB", 0, BITS) + qq.tobytes()
+            a = qq[:, 0].astype(np.int64); b = qq[:, 1].astype(np.int64)
+            if PHASED:
+                k = 2 * DEN - a - b; pv = a * (DEN - a) + b * (DEN - b)
+            else:
+                k = 2 * DEN - 2 * a - b; pv = DEN * (4 * DEN - 4 * a - 3 * b) - k * k
+            k[mm] = 0; pv[mm] = 0; Kall[:, j] = k; Mall[:, j] = mm; PVall[:, j] = pv
+        body = struct.pack("<IHBB", N, 2, 2, 2) + ploid.tobytes() + struct.pack("<BB", 1 if PHASED else 0, BITS) + qq.tobytes()
         c = zlib.compress(body, 6)
         v += struct.pack("<II", len(c) + 4, len(body)) + c
         f.write(v)
@@ -131,9 +152,9 @@ first = open(pre + ".bgen", "rb").read(1000)
 db.execute("INSERT INTO Metadata VALUES (?,?,?,?,?)", (os.path.basename(pre) + ".bgen", os.path.getsize(pre + ".bgen"), int(os.path.getmtime(pre + ".bgen")), first, 0))
 db.commit(); db.close()
 if SAVE_NPY:
-    np.save(pre + ".k.npy", Kall); np.save(pre + ".miss.npy", Mall)
+    np.save(pre + ".k.npy", Kall); np.save(pre + ".miss.npy", Mall); np.save(pre + ".pv.npy", PVall)
 open(pre + ".z", "w").write("\n".join(zl) + "\n")
 open(pre + ".sample", "w").write("ID_1 ID_2 missing\n0 0 0\n" + "".join(f"{s} {s} 0\n" for s in samples))
 open(pre + ".master", "w").write("z;bgen;bgi;sample;bdose;bcor;ld;n_samples\n"
     f"{pre}.z;{pre}.bgen;{pre}.bgen.bgi;{pre}.sample;{pre}.bdose;{pre}.bcor;{pre}.ld;{N}\n")
-print(f"wrote {pre}.bgen  N={N} M={M} profile={PROFILE} bits={BITS}")
+print(f"wrote {pre}.bgen  N={N} M={M} profile={PROFILE} bits={BITS}{' phased' if PHASED else ''}")
