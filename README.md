@@ -1,15 +1,15 @@
 # fastLD
 
-Fast, exact LD (SNP correlation) matrices for fine-mapping, computed straight from **BGEN**,
-**PLINK 1 bed** or **PLINK 2 pgen** files for the SNPs listed in a Z file. Output is a full dense
-matrix as text (optionally gzipped) or as a compact BCOR file, ready for SuSiE, FINEMAP and similar
-tools.
+fastLD computes exact LD (SNP correlation) matrices for fine-mapping from BGEN, PLINK 1 bed or
+PLINK 2 pgen files, for the SNPs listed in a Z file. It writes the full dense matrix as text (plain
+or gzipped) or as a compact BCOR file, for SuSiE, FINEMAP and similar tools.
 
-* **Exact.** Correlations are computed from exact integer sums wherever the data allow (8-bit
-  dosages, hard calls, low missingness). There every printed value is the correctly rounded true
-  value, identical for any thread count and on any CPU.
+* **Exact.** Where the data allow (8-bit dosages, hard calls, low missingness), the correlations
+  come from exact integer sums, so every printed value is the correctly rounded true value,
+  identical for any thread count and on any CPU.
 * **Fast on one thread.** SIMD kernels for imputed dosages, a sparse path for low-frequency
-  variants and a bit-plane path for hard calls. See [Benchmarks](#benchmarks).
+  variants and a bit-plane path for hard calls make it 12 to 35 times faster than LDstore v2.0
+  ([Benchmarks](#benchmarks)).
 * **Low memory.** Dosages are held in 2 bytes per genotype (2 bits for hard calls) and the matrix
   as a packed triangle; `--memory` caps usage for very large regions.
 * **Drop-in.** Accepts LDstore v2 master files and command lines unchanged and writes BCOR v1.1.
@@ -60,8 +60,8 @@ fastLD --in-files master --write-text --n-threads 1
 
 ## Master file
 
-Columns are found by name; unknown columns are ignored. The genotype format follows from the
-columns. `--format bgen|bed|pgen` optionally checks it.
+fastLD finds the columns by name and ignores unknown ones. The columns set the genotype format;
+`--format bgen|bed|pgen` checks it.
 
 | Input | Columns |
 |---|---|
@@ -78,7 +78,8 @@ columns. `--format bgen|bed|pgen` optionally checks it.
 **SNP matching and allele order.** The LD sign always refers to the Z file's `allele2`, so the
 matrix lines up with summary statistics whose effect allele is `allele2`.
 
-* BGEN: exact match of rsid, chromosome, position, allele1 and allele2 in the `.bgi` index.
+* BGEN: exact match of rsid, chromosome, position, allele1 and allele2 in the `.bgi` index, so
+  the Z file must spell the chromosome as the index does (`01` where the index has `01`).
 * bed/pgen: same position, same chromosome (a leading `chr` and leading zeros are ignored; 23/24/25/26
   are read as X/Y/XY/MT) and the same pair of alleles in either order. Variants stored the other
   way round are flipped. If several variants fit, the one whose ID equals the Z-file rsid is used.
@@ -115,6 +116,7 @@ samples; a missing value contributes zero after centring).
 
 **Gzipped text.** Name the output `something.ld.gz`. The decompressed content is byte-identical to
 the plain text. `zcat`, R (`data.table::fread`, `read.table`, `gzfile`) and Python read it directly.
+Each row is its own gzip member, so a reader such as fastCOND can decompress single rows.
 
 **BCOR.** The strict lower triangle as fixed-size integers, `floor((r + 1) * 2^(8b-2))` for `b`
 bytes per value, plus the SNP list. This is the format FINEMAP reads.
@@ -123,12 +125,12 @@ bytes per value, plus the SNP list. This is the format FINEMAP reads.
 order, with the header `rsid allele1 allele2 allele2_freq allele2_var info`. `allele2_freq` is the
 mean allele2 dosage / 2 and `allele2_var` the dosage variance, both over the samples with a value:
 the same sums as the correlations, so they describe exactly the sample the LD comes from. `info` is
-IMPUTE's info score of those samples, $1 - \sum_i \mathrm{Var}(g_i) / (2n f(1-f))$, from each
+IMPUTE's info score of those samples, $`1 - \sum_i \mathrm{Var}(g_i) / (2n f(1-f))`$, from each
 sample's posterior genotype variance (BGEN probabilities, phased or unphased). It is 1 for hard
 calls and monomorphic SNPs, `NA` for PLINK 2 dosages (which carry no probabilities), and can fall
-below 0 where the genotypes are very uncertain. A SNP without any value gets `NA`. Conditional
-analysis with fastCOND reads this file (`--ld-freq`) to drop SNPs whose GWAS and LD-sample
-frequencies disagree, to take each SNP's variance from the LD sample, and to report each SNP's info.
+below 0 where the genotypes are very uncertain. A SNP without any value gets `NA`. fastCOND reads
+this file (`--ld-freq`) to drop SNPs whose GWAS and LD-sample frequencies disagree, to take each
+SNP's variance from the LD sample, and to report each SNP's info.
 
 Sizes and write times for a 4,000-SNP region (16 million values), one thread:
 
