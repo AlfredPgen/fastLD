@@ -1,30 +1,22 @@
-// PLINK 1 (.bed/.bim/.fam) and PLINK 2 (.pgen/.pvar/.psam) sources.
-//
-// SNP matching (Z file row -> genotype file variant): same position, same chromosome after removing
-// a leading "chr" and leading zeros (23/24/25/26 read as X/Y/XY/MT), same UNORDERED allele pair; among several candidates the one
-// whose ID equals the Z rsid is taken. Zero matches or several remaining matches are errors.
-// The dosage counted is that of the Z file's allele2; variants listed the other way round are
-// flipped (count = 2 - count).
-//
-// Numerators: hard calls (bed; pgen without a dosage track) are scaled as 8-bit BGEN hard calls
-// (k = 255 * count, den = 255), so a hard-call data set gives byte-identical output in all three
-// formats. pgen dosages are exact in 1/16384 units (k = 0..32768, den = 16384).
+// PLINK 1 (bed, bim, fam) and PLINK 2 (pgen, pvar, psam) readers, with
+// hard calls on the scale of 8-bit BGEN (k = 255 x count).
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <fstream>
 #include <unordered_map>
 
 #include "common.hpp"
 #include "pgenlib/pgenlib_read.h"
 
+// Normalises a chromosome name: no chr prefix, no leading zeros, and 23 to 26 as X, Y, XY and MT.
 static string norm_chrom(string c) {
     if (c.size() > 3 && (c.compare(0, 3, "chr") == 0 || c.compare(0, 3, "CHR") == 0)) c = c.substr(3);
     size_t z = 0;
     while (z + 1 < c.size() && c[z] == '0') z++;
     c = c.substr(z);
-    // PLINK numeric codes and common aliases of the non-autosomes
     if (c == "23" || c == "x") return "X";
     if (c == "24" || c == "y") return "Y";
     if (c == "25" || c == "xy") return "XY";
@@ -32,9 +24,11 @@ static string norm_chrom(string c) {
     return c;
 }
 
+// One variant of a bim or pvar file.
 struct VarRec { string chrom, id, a1, a2; uint32_t pos; bool multi = false; };
 
-// match Z SNPs to variants; sets s.off = variant index and s.flip
+// Matches each Z-file SNP to one variant by chromosome, position and unordered
+// alleles (the ID decides between several), and sets its index and flip.
 static void match_variants(vector<Snp>& snps, const vector<VarRec>& vars, const string& zfn, const string& gfn,
                            bool counted_is_a2) {
     std::unordered_map<string, vector<uint32_t>> by;
@@ -62,14 +56,14 @@ static void match_variants(vector<Snp>& snps, const vector<VarRec>& vars, const 
         const VarRec& r = vars[cand[0]];
         if (r.multi) { fprintf(stderr, "Error : SNP '%s' matches a multiallelic variant in '%s'\n", s.rsid.c_str(), gfn.c_str()); bad = true; continue; }
         s.off = cand[0];
-        // the file counts allele (counted_is_a2 ? r.a2 : r.a1); flip unless that is the Z allele2
+        // The dosage is flipped unless the allele that the file counts is the Z file's allele2.
         const string& counted = counted_is_a2 ? r.a2 : r.a1;
         s.flip = counted != s.a2;
     }
     if (bad) { fputc('\n', stderr); exit(1); }
 }
 
-// incl: first token of each line matched to IID
+// Selects the samples whose IID is listed in the incl file and checks n_samples.
 static void select_samples(const vector<string>& iids, const std::map<string, string>& c, const string& master, int line,
                            size_t n_samples, const string& gfn, vector<uint32_t>& incl, size_t& n_incl) {
     auto it = c.find("incl");
@@ -90,7 +84,7 @@ static void select_samples(const vector<string>& iids, const std::map<string, st
     }
 }
 
-// fill v from per-sample counts g (0,1,2; 3 = missing) of the counted allele, hard-call scale
+// Fills a SNP from per-sample allele counts: 0, 1, 2, or 3 for missing.
 static void var_from_counts(Var& v, const uint8_t* g, size_t n, bool flip) {
     v.k.resize(n); v.miss.resize(n);
     for (size_t i = 0; i < n; i++) {
@@ -101,16 +95,14 @@ static void var_from_counts(Var& v, const uint8_t* g, size_t n, bool flip) {
         v.miss[i] = m;
     }
     v.den = 255; v.bits = 8; v.hard = true; v.sums_done = false;
-    v.pv = 0; v.pv_known = true;   // hard calls: no genotype uncertainty, info 1
+    v.pv = 0; v.pv_known = true;
     finish_var(v);
 }
 
-// Byte lookup table for 2-bit packed genotypes (4 samples per byte): numerators (hard-call scale),
-// missing flags and the exact per-byte contributions to sx, sxx, n_miss, c0 (k == 0), c2 (k == 510).
+// Table from a byte of four 2-bit genotypes to their numerators, missing flags and sums.
 struct ByteLut {
     int32_t k[256][4]; uint8_t m[256][4];
     int32_t sx[256], sxx[256]; uint8_t nm[256], c0[256], c2[256];
-    // count_of_code[c] = copies of the counted allele for 2-bit code c (3 = missing)
     void init(const uint8_t count_of_code[4], bool flip) {
         for (int b = 0; b < 256; b++) {
             sx[b] = sxx[b] = 0; nm[b] = c0[b] = c2[b] = 0;
@@ -124,7 +116,8 @@ struct ByteLut {
         }
     }
 };
-static const ByteLut& lut_for(int kind, bool flip) {   // kind 0: bed codes, 1: pgen codes
+// Returns the table for bed (kind 0) or pgen (kind 1) codes, built on first use.
+static const ByteLut& lut_for(int kind, bool flip) {
     static ByteLut L[2][2];
     static bool done[2][2] = {{false, false}, {false, false}};
     static const uint8_t bed_cnt[4] = {2, 3, 1, 0}, pgen_cnt[4] = {0, 1, 2, 3};
@@ -132,7 +125,7 @@ static const ByteLut& lut_for(int kind, bool flip) {   // kind 0: bed codes, 1: 
     if (!done[kind][flip]) { L[kind][flip].init(kind ? pgen_cnt : bed_cnt, flip); done[kind][flip] = true; }
     return L[kind][flip];
 }
-// decode 2-bit packed genotypes of N samples (all included) into v
+// Fills a SNP from the 2-bit packed genotypes of all samples with the table.
 static void var_from_packed(Var& v, const uint8_t* raw, size_t N, const ByteLut& L) {
     v.k.resize(N); v.miss.resize(N);
     int32_t* k = v.k.data(); uint8_t* m = v.miss.data();
@@ -150,12 +143,13 @@ static void var_from_packed(Var& v, const uint8_t* raw, size_t N, const ByteLut&
     }
     v.sx = sx; v.sxx = sxx; v.n_miss = nm; v.c0 = c0; v.c2 = c2; v.sums_done = true;
     v.den = 255; v.bits = 8; v.hard = true;
-    v.pv = 0; v.pv_known = true;   // hard calls: no genotype uncertainty, info 1
+    v.pv = 0; v.pv_known = true;
     finish_var(v);
 }
 
-// ------------------------------------------------------------------ PLINK 1 bed
+// Buffers of one thread.
 struct BedCtx { vector<uint8_t> raw, g; };
+// An open PLINK 1 bed file.
 class BedSource : public Source {
 public:
     string bed; int fd = -1; uint64_t fsize = 0;
@@ -178,11 +172,11 @@ public:
         size_t got = 0;
         while (got < bpv) {
             ssize_t r = pread(fd, c.raw.data() + got, bpv - got, off + got);
+            if (r < 0 && errno == EINTR) continue;
             if (r <= 0) die("short read in '" + bed + "'");
             got += r;
         }
-        // bed codes vs bim: 00 hom first allele (bim col 5), 01 missing, 10 het, 11 hom second allele
-        // -> count of the bim col-5 allele: 2, missing, 1, 0
+        // Bed codes 00, 01, 10 and 11 are 2, missing, 1 and 0 copies of the bim file's column-5 allele.
         if (incl.empty()) { var_from_packed(v, c.raw.data(), N, lut_for(0, s.flip)); return; }
         static const uint8_t cnt[4] = {2, 3, 1, 0};
         c.g.resize(n_incl);
@@ -192,6 +186,7 @@ public:
     }
 };
 
+// Opens the bed, bim and fam files, selects the samples and matches the SNPs.
 static std::unique_ptr<Source> open_bed(const std::map<string, string>& c, const string& master, int line,
                                         vector<Snp>& snps, size_t n_samples) {
     auto get = [&](const string& k) -> string {
@@ -236,23 +231,24 @@ static std::unique_ptr<Source> open_bed(const std::map<string, string>& c, const
         die("'" + src->bed + "' has " + std::to_string(src->fsize) + " bytes, expected " + std::to_string(3 + uint64_t(vars.size()) * src->bpv) +
             " for " + std::to_string(vars.size()) + " variants x " + std::to_string(src->N) + " samples");
     select_samples(iids, c, master, line, n_samples, src->bed, src->incl, src->n_incl);
-    match_variants(snps, vars, get("z"), bim, false);   // bed counts are of the bim column-5 allele
+    match_variants(snps, vars, get("z"), bim, false);
     src->snps = &snps;
     return src;
 }
 
-// ------------------------------------------------------------------ PLINK 2 pgen (pgenlib)
 using namespace plink2;
 
+// pgenlib reader and buffers of one thread.
 struct PgenCtx {
     PgenReader pgr;
     unsigned char* alloc = nullptr;
     uintptr_t* genovec = nullptr; uintptr_t* dpresent = nullptr; uint16_t* dmain = nullptr;
     vector<uint8_t> g;
-    vector<uint16_t> dz;   // dosage per sample (0xFFFF = none), file order
+    vector<uint16_t> dz;
     ~PgenCtx() { PglErr e = kPglRetSuccess; CleanupPgr(&pgr, &e); aligned_free_cond(alloc); }
 };
 
+// An open PLINK 2 pgen file, read through pgenlib.
 class PgenSource : public Source {
 public:
     string pgen;
@@ -293,13 +289,14 @@ public:
             die("error reading variant of SNP '" + s.rsid + "' from '" + pgen + "'");
         auto code = [&](size_t i) { return uint8_t((c.genovec[i / kBitsPerWordD2] >> (2 * (i % kBitsPerWordD2))) & 3); };
         if (!dosages && incl.empty()) { var_from_packed(v, reinterpret_cast<const uint8_t*>(c.genovec), N, lut_for(1, s.flip)); return; }
-        if (!dosages || dct == 0) {   // hard calls: ALT counts 0/1/2, 3 = missing
+        // Hard calls are ALT counts: 0, 1, 2, or 3 for missing.
+        if (!dosages || dct == 0) {
             c.g.resize(n_incl);
             if (incl.empty()) for (size_t i = 0; i < N; i++) c.g[i] = code(i);
             else for (size_t o = 0; o < n_incl; o++) c.g[o] = code(incl[o]);
             if (!dosages) { var_from_counts(v, c.g.data(), n_incl, s.flip); return; }
         }
-        // dosages: exact numerators in 1/16384 units (32768 = 2 copies of ALT)
+        // Dosages are exact numerators in 1/16384 units, with the hard call for a sample that has none.
         vector<uint16_t>& dz = c.dz;
         dz.assign(N, 0xFFFF);
         {
@@ -319,11 +316,12 @@ public:
             v.k[o] = m ? 0 : k; v.miss[o] = m;
         }
         v.den = 16384; v.bits = 15; v.hard = hard; v.sums_done = false;
-        v.pv = 0; v.pv_known = hard;   // dosages carry no probabilities: info only for hard calls (1)
+        v.pv = 0; v.pv_known = hard;
         finish_var(v);
     }
 };
 
+// Opens the pgen, pvar and psam files, selects the samples and matches the SNPs.
 static std::unique_ptr<Source> open_pgen(const std::map<string, string>& c, const string& master, int line,
                                          vector<Snp>& snps, size_t n_samples) {
     auto get = [&](const string& k) -> string {
@@ -345,7 +343,8 @@ static std::unique_ptr<Source> open_pgen(const std::map<string, string>& c, cons
             l = trim_cr(l);
             if (l.empty() || (l[0] == '#' && l.size() > 1 && l[1] == '#')) continue;
             auto t = split(l, " \t", true);
-            if (!hdr && l[0] == '#') {   // #CHROM POS ID REF ALT ...
+            // A header line (#CHROM POS ID REF ALT) gives the column order.
+            if (!hdr && l[0] == '#') {
                 hdr = true; t[0] = t[0].substr(1);
                 for (int k = 0; k < (int)t.size(); k++) {
                     if (t[k] == "CHROM") ic = k; else if (t[k] == "POS") ip = k; else if (t[k] == "ID") ii = k;
@@ -353,7 +352,8 @@ static std::unique_ptr<Source> open_pgen(const std::map<string, string>& c, cons
                 }
                 continue;
             }
-            if (!hdr) {   // headerless .pvar = .bim column order: CHROM ID CM POS ALT REF
+            // Without a header line the columns are those of a bim file.
+            if (!hdr) {
                 if (t.size() < 6) die("pvar file '" + pvar + "' has a line with fewer than 6 columns");
                 VarRec r; r.chrom = norm_chrom(t[0]); r.id = t[1]; r.pos = (uint32_t)strtoul(t[3].c_str(), nullptr, 10); r.a1 = t[5]; r.a2 = t[4];
                 r.multi = r.a2.find(',') != string::npos; vars.push_back(r); continue;
@@ -361,7 +361,7 @@ static std::unique_ptr<Source> open_pgen(const std::map<string, string>& c, cons
             int mx = std::max(std::max(ic, ip), std::max(ii, std::max(ir, ia)));
             if ((int)t.size() <= mx) die("pvar file '" + pvar + "' has a short line");
             VarRec r; r.chrom = norm_chrom(t[ic]); r.id = t[ii]; r.pos = (uint32_t)strtoul(t[ip].c_str(), nullptr, 10);
-            r.a1 = t[ir]; r.a2 = t[ia];   // a1 = REF, a2 = ALT (counted)
+            r.a1 = t[ir]; r.a2 = t[ia];
             r.multi = r.a2.find(',') != string::npos;
             vars.push_back(r);
         }
@@ -382,11 +382,11 @@ static std::unique_ptr<Source> open_pgen(const std::map<string, string>& c, cons
                 first = false; continue;
             }
             first = false;
-            if (iid_col < 0) iid_col = t.size() >= 2 ? 1 : 0;   // headerless .psam = .fam
+            if (iid_col < 0) iid_col = t.size() >= 2 ? 1 : 0;
             if ((int)t.size() > iid_col) iids.push_back(t[iid_col]);
         }
     }
-    // pgenlib file info
+    // Open the pgen file with pgenlib and allocate what its header asks for.
     PreinitPgfi(&src->pgfi);
     PgenHeaderCtrl header_ctrl;
     uintptr_t pgfi_alloc_cacheline_ct = 0;
@@ -394,7 +394,6 @@ static std::unique_ptr<Source> open_pgen(const std::map<string, string>& c, cons
     if (PgfiInitPhase1(src->pgen.c_str(), nullptr, (uint32_t)vars.size(), (uint32_t)iids.size(), &header_ctrl, &src->pgfi, &pgfi_alloc_cacheline_ct, errstr) != kPglRetSuccess)
         die(string("cannot open '") + src->pgen + "': " + (errstr + 7));
     if ((header_ctrl & 0x30) != 0 || src->pgfi.raw_variant_ct != vars.size()) {
-        // allele_idx_offsets needed (multiallelic variants): build them from the pvar
         if (src->pgfi.raw_variant_ct != vars.size()) die("'" + src->pgen + "' and '" + pvar + "' disagree on the number of variants");
     }
     vector<uintptr_t> aio;
@@ -417,11 +416,12 @@ static std::unique_ptr<Source> open_pgen(const std::map<string, string>& c, cons
     if (src->N != iids.size()) die("'" + src->pgen + "' has " + std::to_string(src->N) + " samples, '" + psam + "' lists " + std::to_string(iids.size()));
     src->dosages = (src->pgfi.gflags & kfPgenGlobalDosagePresent) != 0;
     select_samples(iids, c, master, line, n_samples, src->pgen, src->incl, src->n_incl);
-    match_variants(snps, vars, get("z"), pvar, true);   // pgen counts ALT
+    match_variants(snps, vars, get("z"), pvar, true);
     src->snps = &snps;
     return src;
 }
 
+// Opens a PLINK 1 or PLINK 2 dataset.
 std::unique_ptr<Source> open_plink(const std::map<string, string>& c, const string& master, int line,
                                    vector<Snp>& snps, size_t n_samples, const string& fmt) {
     return fmt == "bed" ? open_bed(c, master, line, snps, n_samples) : open_pgen(c, master, line, snps, n_samples);

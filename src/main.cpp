@@ -1,15 +1,7 @@
-// fastLD: exact LD (SNP correlation) matrices from BGEN, PLINK 1 bed and PLINK 2 pgen files.
-// Accepts LDstore v2 master files and command lines and writes the same output formats
-// (text .ld, optionally gzipped, and BCOR v1.1).  See README.md.
-//
-// Conventions (same as LDstore v2.0, verified empirically):
-//   * SNP order = Z-file order; unmatched SNP -> error
-//   * n_samples must equal #samples in the genotype file, unless an incl file is given
-//   * missing rate >= --sample-miss -> correlations "nan" (BCOR NA code);
-//     otherwise missing dosages are mean-imputed
-//   * zero-variance SNP -> "-nan" (nan has precedence); diagonal always 1
-//   * BCOR value = floor((r+1) * 2^(8b-2)), NA = 0xD0.. pattern
+// fastLD computes exact LD matrices from BGEN, PLINK 1 bed and PLINK 2
+// pgen files, and reads and writes LDstore v2's formats.
 #include <fstream>
+#include <new>
 
 #include <omp.h>
 
@@ -20,8 +12,8 @@
 
 extern "C" void openblas_set_num_threads(int);
 
+// Prints the options as a table, where an empty flag continues the row above.
 static void usage() {
-    // one row per line: the flag (empty: a continuation) and its text, printed in a fixed-width flag column
     static const char* const rows[][2] = {
         {"--in-files", "master file (';'-separated), one dataset per line. Genotype columns:"},
         {"", "  BGEN:    z;bgen;bgi;[sample;incl;]ld|bcor;n_samples"},
@@ -50,9 +42,10 @@ static void usage() {
         {"--force-double", "always use the floating-point (BLAS dsyrk) path"},
     };
     printf("fastLD %s: exact LD matrices from BGEN / PLINK bed / PLINK pgen genotypes\n\n", FASTLD_VERSION);
-    for (const auto& r : rows) printf("%-18s%s\n", r[0], r[1]);   // the longest flag (16 characters) keeps 2 spaces
+    for (const auto& r : rows) printf("%-18s%s\n", r[0], r[1]);
 }
 
+// Reads the command line and checks the values.
 static Opts parse_args(int argc, char** argv) {
     Opts o;
     auto need = [&](int& i) -> string {
@@ -68,7 +61,7 @@ static Opts parse_args(int argc, char** argv) {
         string a = argv[i];
         if (a == "--help" || a == "-h") { usage(); exit(0); }
         else if (a == "--version") {
-            printf("fastLD %s\nkernels: %s\n", FASTLD_VERSION, ldk::compiled_kernels().c_str());
+            printf("fastLD %s\nkernels: %s; 8-bit BGEN decoding: %s\n", FASTLD_VERSION, ldk::compiled_kernels().c_str(), bgen_decoder_name());
             exit(0);
         }
         else if (a == "--in-files") o.in_files = need(i);
@@ -100,8 +93,10 @@ static Opts parse_args(int argc, char** argv) {
     return o;
 }
 
+// One line of the master file, as column name to value.
 struct Dataset { std::map<string, string> col; int line; };
 
+// Reads the master file: a header line, then one ';'-separated dataset per line.
 static vector<Dataset> read_master(const string& fn) {
     std::ifstream f(fn);
     if (!f) die("cannot open master file '" + fn + "'");
@@ -121,7 +116,7 @@ static vector<Dataset> read_master(const string& fn) {
     return ds;
 }
 
-// which genotype format the master-file columns describe
+// Returns the genotype format that the master-file columns name.
 static string detect_format(const std::map<string, string>& c, const string& master) {
     auto has = [&](const char* k) { auto it = c.find(k); return it != c.end() && !it->second.empty(); };
     vector<string> f;
@@ -133,8 +128,10 @@ static string detect_format(const std::map<string, string>& c, const string& mas
     return f[0];
 }
 
+// Runs each selected dataset: match the SNPs, compute the LD matrix, spot-check it and write the outputs.
 int main(int argc, char** argv) {
     auto T0 = Clock::now();
+    std::set_new_handler([] { die("out of memory (--memory GB bounds the exact integer paths)"); });
     Opts o = parse_args(argc, argv);
     puts("\n|--------------------------------------|\n| fastLD " FASTLD_VERSION "                         |\n|  genotypes -> exact LD matrix        |\n|--------------------------------------|\n");
     const int nt = o.n_threads;
@@ -171,9 +168,15 @@ int main(int argc, char** argv) {
         char* e; size_t n_samples = strtoull(ns_str.c_str(), &e, 10);
         if (*e || ns_str[0] == '-') die("Master file '" + o.in_files + "': invalid n_samples '" + ns_str + "'");
         info("Z file", zfn);
+        string ffn;
         if (!o.stats) {
-            if (o.write_text) info("LD matrix", get("ld"));
-            if (o.write_bcor) info("BCOR file", get("bcor"));
+            if (o.write_text) { info("LD matrix", get("ld")); check_output(get("ld")); }
+            if (o.write_bcor) { info("BCOR file", get("bcor")); check_output(get("bcor")); }
+            if (o.write_freq) {
+                auto it = c.find("freq");
+                ffn = it != c.end() && !it->second.empty() ? it->second : (o.write_text ? get("ld") : get("bcor")) + ".freq";
+                check_output(ffn);
+            }
         }
         vector<Snp> snps = read_z(zfn);
         std::unique_ptr<Source> src = fmt == "bgen" ? open_bgen(c, o.in_files, ds[di].line, snps, n_samples)
@@ -185,19 +188,19 @@ int main(int argc, char** argv) {
         Timing tm;
         vector<SnpStats> st;
         {
+            // The temporary LD file of a --memory run goes next to the output.
             const string outp = o.write_text ? get("ld") : get("bcor");
             const size_t sl = outp.find_last_of('/');
             o.tmp_dir = sl == string::npos ? "." : (sl == 0 ? "/" : outp.substr(0, sl));
         }
         std::unique_ptr<LDMatrix> R = compute_ld(*src, snps.size(), o, st, tm);
+        spot_check(*src, *R, snps, st, tm.exact);
 
         auto t = Clock::now();
         if (o.write_text) write_text(get("ld"), *R, st, nt, o.precision);
         if (o.write_bcor) write_bcor(get("bcor"), *R, snps, st, (uint32_t)src->n_samples(), o.compression, nt);
         info("Writing correlations", "done! (" + std::to_string(secs(t)) + " s)");
         if (o.write_freq) {
-            auto it = c.find("freq");
-            const string ffn = it != c.end() && !it->second.empty() ? it->second : (o.write_text ? get("ld") : get("bcor")) + ".freq";
             write_freq(ffn, snps, st, src->n_samples());
             info("Allele frequencies", ffn);
         }

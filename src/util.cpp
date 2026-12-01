@@ -1,11 +1,19 @@
+// Messages, string helpers, the Z-file reader and the sums of a decoded SNP.
+#include <unistd.h>
+
 #include <fstream>
 
 #include "common.hpp"
 
+string g_partial_output;
+
+// Prints the message, removes the unfinished output file and ends the process at once, whichever thread calls it.
 [[noreturn]] void die(const string& m) {
     fflush(stdout);
     fprintf(stderr, "Error : %s\n\n", m.c_str());
-    exit(1);
+    fflush(stderr);
+    if (!g_partial_output.empty()) unlink(g_partial_output.c_str());
+    _exit(1);
 }
 void info(const char* k, const string& v) { printf("- %-22s: %s\n", k, v.c_str()); fflush(stdout); }
 void warn(const string& m) { fprintf(stderr, "Warning : %s\n", m.c_str()); }
@@ -21,6 +29,7 @@ vector<string> split(const string& s, const string& delims, bool skip_empty) {
 }
 string trim_cr(string s) { while (!s.empty() && (s.back() == '\r' || s.back() == '\n')) s.pop_back(); return s; }
 
+// Reads the Z file by its column names: rsid, chromosome, position, allele1 and allele2.
 vector<Snp> read_z(const string& fn) {
     std::ifstream f(fn);
     if (!f) die("cannot open Z file '" + fn + "'");
@@ -48,6 +57,7 @@ vector<Snp> read_z(const string& fn) {
     return s;
 }
 
+// Returns the first column of a file after skipping the given number of lines.
 vector<string> read_id_file_first_col(const string& fn, int skip_lines) {
     std::ifstream f(fn);
     if (!f) die("cannot open file '" + fn + "'");
@@ -60,8 +70,7 @@ vector<string> read_id_file_first_col(const string& fn, int skip_lines) {
     return ids;
 }
 
-// sums over observed samples, missing index list, and the hard-call scale d:
-// hard_d > 0 iff every observed k is in {0, d, 2d}
+// Fills a decoded SNP's sums, its list of missing samples and its hard-call scale.
 void finish_var(Var& v) {
     const size_t n = v.k.size();
     const int32_t* k = v.k.data();
@@ -79,7 +88,7 @@ void finish_var(Var& v) {
     v.miss_idx.clear();
     if (nm) for (size_t i = 0; i < n; i++) if (m[i]) v.miss_idx.push_back((uint32_t)i);
     if (v.hard) { v.hard_d = v.den; return; }
-    // general case: at most two distinct non-zero values a < b with b == 2a (or a single value)
+    // The scale d exists when every observed value is 0, d or 2d.
     int32_t a = 0, b = 0;
     for (size_t i = 0; i < n; i++) {
         int32_t x = k[i];
@@ -87,5 +96,5 @@ void finish_var(Var& v) {
         if (!a) a = x; else if (!b) b = x; else { v.hard_d = 0; return; }
     }
     if (a && b) { if (a > b) std::swap(a, b); v.hard_d = (b == 2 * a) ? a : 0; }
-    else v.hard_d = a ? a : v.den;   // single non-zero value (or none): k in {0, a}
+    else v.hard_d = a ? a : v.den;
 }

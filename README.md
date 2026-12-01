@@ -149,6 +149,10 @@ A full dense matrix is always written. Thresholded or banded matrices are delibe
 offered: dropping entries breaks the consistency between LD and z-scores that fine-mapping relies
 on.
 
+Every output is written as `NAME.tmp` and renamed to `NAME` when complete, so a file under its
+final name is never partial. An output that cannot be created stops the run before the genotypes
+are read.
+
 ## Loading into R
 
 An R numeric matrix takes 8 bytes per value whatever the file looks like, so the file format does
@@ -208,8 +212,8 @@ Each SNP is decoded to exact integer dosage numerators. Sums and cross products 
 integers and the correlation is evaluated once at the end in double precision.
 
 * **Dosages (8-bit BGEN and similar):** 16-bit integers in 16-SNP panels, an AVX-512 VNNI
-  outer-product kernel with AVX-512BW (for AVX-512 CPUs without VNNI), AVX2 and scalar fallbacks,
-  and cache blocking.
+  outer-product kernel with AVX-512BW (for AVX-512 CPUs without VNNI), AVX-VNNI, AVX2 and scalar
+  fallbacks, and blocks sized to the CPU's L2 cache.
 * **Low-frequency variants:** SNPs whose minor-allele dosage is zero for at least 90% of samples
   are stored as sparse lists, so their pairs cost the number of carriers and not the number of
   samples.
@@ -226,6 +230,11 @@ integers and the correlation is evaluated once at the end in double precision.
   missing samples (up to 2.5% missing on average).
 * **Floating-point fallback** (OpenBLAS `dsyrk`): probabilities with 12 bits or more (for example
   16-bit BGEN from qctool or plink2), pgen dosages, or heavy missingness.
+* **Checks in every run:** at start-up each SIMD kernel and decoder is compared with the plain code
+  on random input, and one that differs is skipped with a warning. Before anything is written, 32
+  random SNP pairs are decoded again by the plain decoder and their correlations recomputed with
+  plain sums. The run stops unless the matrix holds those values bit for bit (within 1e-9 on the
+  floating-point path). The log line `Spot check` reports it.
 
 ## Tests
 
@@ -238,7 +247,8 @@ integers and the correlation is evaluated once at the end in double precision.
 | `make asan` | the self-contained tests under AddressSanitizer and UBSan | |
 
 `tests/golden.sh OLD_BIN NEW_BIN` checks that two builds give byte-identical output; it is the
-regression test between releases.
+regression test between releases. It also runs a deliberately wrong kernel (`FASTLD_FAULT`) to
+confirm that the start-up check refuses it and that the spot check stops the run.
 
 ## Compatibility with LDstore
 
@@ -263,9 +273,10 @@ trait-associated genomic regions by using summary statistics from genome-wide as
 
 ## Tuning
 
-Normally not needed. `FASTLD_KERNEL=avx512bw|avx2|scalar` forces a kernel, `FASTLD_GZIP_LEVEL=1..12`
-sets the gzip level (default 6), `FASTLD_COPIES=0` computes repeated dosages again, `FASTLD_PROFILE=1`
-prints phase timings and memory use to stderr.
+Normally not needed. `FASTLD_KERNEL=avx512bw|avxvnni|avx2|scalar` forces a kernel,
+`FASTLD_GZIP_LEVEL=1..12` sets the gzip level (default 6), `FASTLD_COPIES=0` computes repeated
+dosages again, `FASTLD_SPOT=N` sets the number of spot-checked pairs (default 32, 0 for none),
+`FASTLD_PROFILE=1` prints phase timings and memory use to stderr.
 
 ## Licence
 

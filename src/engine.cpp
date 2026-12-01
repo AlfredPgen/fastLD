@@ -1,14 +1,5 @@
-// LD engine.
-//
-// Storage: every active SNP (not NA, not monomorphic) gets a "slot" in Z-file order. Dense
-// slots live in 16-SNP panels interleaved by sample pair (see kernels.hpp); missing values are
-// stored as 0 and listed per SNP. Integer path results go into a packed triangle (PackedTri),
-// the floating-point (dsyrk) path into a full matrix.
-//
-// Exactness contract: the integer path computes the exact integer sums of the baseline and
-// then evaluates r exactly as the baseline does:
-//   num = n*C_ij - sx_i*sx_j (int128),  V = n*sxx - sx^2 (int128),
-//   r = double(num) / sqrt(double(Vi) * double(Vj))
+// LD engine: stores the decoded SNPs and computes every r from exact integer
+// sums by LDstore's formula, r = (n C - sx_i sx_j) / sqrt(V_i V_j).
 #include <omp.h>
 #include <malloc.h>
 #include <sys/mman.h>
@@ -20,34 +11,38 @@ extern "C" {
 #include <cblas.h>
 }
 
-static long rss_mb() {   // for FASTLD_PROFILE
+// Resident memory of the process in MB, for FASTLD_PROFILE.
+static long rss_mb() {
     FILE* f = fopen("/proc/self/statm", "r"); long a = 0, b = 0;
     if (f) { if (fscanf(f, "%ld %ld", &a, &b) != 2) b = 0; fclose(f); }
     return b * 4096 / (1 << 20);
 }
+// Resident part of a mapping in MB, for FASTLD_PROFILE.
 static size_t resident_mb(const void* p, size_t bytes) {
     size_t pg = (bytes + 4095) / 4096; vector<unsigned char> mv(pg);
     if (mincore(const_cast<void*>(p), bytes, mv.data()) != 0) return 0;
     size_t res = 0; for (auto c : mv) res += c & 1;
     return res * 4096 >> 20;
 }
-// a size as people read it: 7.5 GB (three decimals, 7.499 GB, read like a thousands separator), 0.25 GB below 1 GB
+// Formats a size as 7.5 GB, with two decimals below 1 GB.
 static string gb(double bytes) {
     char s[32];
     snprintf(s, sizeof s, bytes >= 1e9 ? "%.1f GB" : "%.2f GB", bytes / 1e9);
     return s;
 }
+// Reads a number from an environment variable.
 static size_t env_size(const char* name, size_t def) {
     const char* v = getenv(name);
     return v && *v ? strtoull(v, nullptr, 10) : def;
 }
 
+// Copies a decoded SNP's sums into its statistics and sets the NA, monomorphic and minor-allele flags.
 static void set_stats(const Var& v, size_t n, double sample_miss, SnpStats& s) {
     s.sx = v.sx; s.sxx = v.sxx; s.n_miss = v.n_miss; s.den = v.den; s.bits = v.bits;
     s.hard = v.hard; s.hard_d = v.hard_d;
     s.pv = v.pv; s.pv_known = v.pv_known;
     const size_t nobs = n - v.n_miss;
-    __int128 ssn = (__int128)nobs * v.sxx - (__int128)v.sx * v.sx;  // = nobs * sum (k - mean)^2, exact
+    __int128 ssn = (__int128)nobs * v.sxx - (__int128)v.sx * v.sx;
     s.mono = nobs == 0 || ssn <= 0;
     s.mean = nobs ? double(v.sx) / double(nobs) : 0.0;
     s.inv_sd = s.mono ? 0.0 : 1.0 / sqrt(double(ssn) / double(nobs));
@@ -56,15 +51,15 @@ static void set_stats(const Var& v, size_t n, double sample_miss, SnpStats& s) {
     s.nnz = uint32_t(nobs - (s.flip ? v.c2 : v.c0));
 }
 
-// ------------------------------------------------------------------ dense panel store
+// Dense SNPs as int16 numerators in panels of 16 (float columns above 14 bits),
+// and sparse SNPs as lists of their non-zero minor-allele values.
 struct DenseStore {
     size_t n = 0, npair = 0, pstride = 0, cap_panels = 0, nslots = 0;
-    int16_t* G = nullptr;               // int16 numerators (int16 mode); anonymous mmap = zero-filled
+    int16_t* G = nullptr;
     size_t G_bytes = 0;
-    vector<float> F;                    // float columns (slot-major, n each) for > 14-bit data
+    vector<float> F;
     bool float_mode = false;
     vector<uint32_t> slot2snp;
-    // sparse SNPs: non-zero values after orienting to the minor allele (k' = 2den - k if flipped), CSC
     vector<uint32_t> sp_snp;
     vector<uint64_t> sp_off{0};
     vector<uint32_t> sp_idx;
@@ -76,7 +71,6 @@ struct DenseStore {
         n = n_; npair = (n + 1) / 2; pstride = 32 * std::max<size_t>(npair, 1);
         cap_panels = (max_slots + ldk::PANEL - 1) / ldk::PANEL;
         G_bytes = std::max<size_t>(cap_panels * pstride * sizeof(int16_t), 4096);
-        // anonymous mapping: zero-filled (padding needs no memset), pages are touched only when used
         void* p = mmap(nullptr, G_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) die("out of memory allocating the dosage store");
         madvise(p, G_bytes, MADV_HUGEPAGE);
@@ -86,7 +80,7 @@ struct DenseStore {
     size_t bytes_used() const {
         return (float_mode ? F.size() * sizeof(float) : ((nslots + 15) / 16) * pstride * 2) + sp_idx.size() * 6;
     }
-    // switch to float columns (exact) when numerators do not fit int16
+    // Switches to float columns when the numerators do not fit int16.
     void to_float() {
         F.assign(cap_panels * ldk::PANEL * n, 0.f);
         for (size_t s = 0; s < nslots; s++) {
@@ -98,16 +92,14 @@ struct DenseStore {
     }
 };
 
-
-// ------------------------------------------------------------------ hard-call bit-plane store
-// slot s: p1 = (g >= 1), p2 = (g == 2) with k = d * g; missing samples have both bits 0 and an
-// observed mask o (only SNPs with missing values; the others use the shared all-ones mask)
+// Hard calls as two bit planes per SNP (g >= 1 and g == 2), plus a
+// plane of observed samples for a SNP with missing values.
 struct BitStore {
     size_t n = 0, nw = 0, cap = 0, nslots = 0;
     uint64_t *P1 = nullptr, *P2 = nullptr, *O = nullptr, *ONES = nullptr;
     size_t bytes_each = 0;
     vector<uint32_t> slot2snp;
-    vector<int32_t> omap;       // slot -> index into O, or -1
+    vector<int32_t> omap;
     size_t no = 0;
     static uint64_t* map_zero(size_t bytes) {
         void* p = mmap(nullptr, std::max<size_t>(bytes, 4096), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -138,7 +130,7 @@ struct BitStore {
         if (v.n_miss) omap.push_back((int32_t)no++);
         else omap.push_back(-1);
     }
-    // rebuild exact numerators k = d*g (0 where missing)
+    // Rebuilds the numerators k = d * g of one SNP.
     void get(size_t s, uint32_t d, vector<int32_t>& k) const {
         k.assign(n, 0);
         const uint64_t* a = p1(s); const uint64_t* b = p2(s);
@@ -149,21 +141,18 @@ struct BitStore {
     }
 };
 
-// ------------------------------------------------------------------ decode
-// Decodes all SNPs in Z order (parallel within batches) and fills st. Active SNPs (not NA, not
-// monomorphic) go to the bit-plane store while every one of them is a hard call (bits mode);
-// at the first one that is not, the stored ones are rebuilt exactly into the dense/sparse store.
 extern double g_prof_inflate, g_prof_emit, g_prof_finish;
 
+// Puts decoded SNPs into the dense store, as sparse lists or as lanes of the panels.
 struct Placer {
     DenseStore& ds; vector<SnpStats>& st; size_t n; int nt; double sparse_thr;
-    // stored as a sparse list: at most sparse_thr * n non-zeros after orienting to the minor allele, no missing values
+    // A SNP is stored as a list when it has no missing values and few non-zero minor-allele values.
     bool sparse(size_t j) const {
         return sparse_thr > 0 && st[j].bits <= 10 && st[j].n_miss == 0 && st[j].nnz <= sparse_thr * double(n);
     }
-    // place SNPs js (Z order) whose numerators are ks[t] (n values, 0 where missing)
+    // Stores the SNPs js, whose numerators are ks.
     void place(const vector<size_t>& js, const vector<const int32_t*>& ks) {
-        vector<std::pair<size_t, size_t>> pl;   // (index into js, slot)
+        vector<std::pair<size_t, size_t>> pl;
         bool need_float = false;
         for (size_t t = 0; t < js.size(); t++) {
             const size_t j = js[t];
@@ -191,7 +180,7 @@ struct Placer {
             }
             return;
         }
-        // panels touched; one thread per panel (no shared cache lines)
+        // Each thread fills whole panels, 256 sample pairs at a time so that the writes stay in the L1 cache.
         const size_t p0 = pl.front().second / 16, p1 = pl.back().second / 16;
 #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
         for (size_t p = p0; p <= p1; p++) {
@@ -199,7 +188,6 @@ struct Placer {
             const int32_t* kk[16]; size_t lanes[16]; int nl = 0;
             for (auto& x : pl)
                 if (x.second / 16 == p) { lanes[nl] = x.second % 16; kk[nl] = ks[x.first]; nl++; }
-            // blocked 32-bit transpose: 256 sample pairs (16 KB of the panel) stay in L1
             uint32_t* W = reinterpret_cast<uint32_t*>(P);
             const size_t np = n / 2;
             for (size_t q0 = 0; q0 < np; q0 += 256) {
@@ -215,8 +203,7 @@ struct Placer {
     }
 };
 
-// move all sparse SNPs into dense panels (appended after the dense slots; values rebuilt exactly
-// as k = a + s*k'). Slot order then differs from Z order; the finalizers use min/max indices.
+// Moves every sparse SNP into dense panels, after the dense ones.
 static void fold_sparse(DenseStore& ds, const vector<SnpStats>& st) {
     const size_t n = ds.n;
     for (size_t u = 0; u < ds.nsparse(); u++) {
@@ -235,7 +222,7 @@ static void fold_sparse(DenseStore& ds, const vector<SnpStats>& st) {
     ds.sp_idx.shrink_to_fit(); ds.sp_val.shrink_to_fit();
 }
 
-// decode the listed SNPs (Z indices) and append them to the dense store
+// Decodes the listed SNPs again and appends them to the dense store.
 static void decode_list(const Source& src, const vector<uint32_t>& list, size_t a, size_t b, DenseStore& ds,
                         vector<SnpStats>& st, int nt) {
     const size_t n = src.n_samples();
@@ -248,24 +235,17 @@ static void decode_list(const Source& src, const vector<uint32_t>& list, size_t 
     for (size_t b0 = a; b0 < b; b0 += BATCH) {
         const size_t b1 = std::min(b, b0 + BATCH);
 #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
-        for (size_t t = b0; t < b1; t++) src.decode_k(list[t], vars[t - b0], ctx[omp_get_thread_num()].get());   // statistics known
+        for (size_t t = b0; t < b1; t++) src.decode_k(list[t], vars[t - b0], ctx[omp_get_thread_num()].get());
         js.clear(); ks.clear();
         for (size_t t = b0; t < b1; t++) { js.push_back(list[t]); ks.push_back(vars[t - b0].k.data()); }
         placer.place(js, ks);
     }
 }
 
-// ------------------------------------------------------------------ copies
-// An active SNP without missing values whose numerators equal an earlier SNP p's (or 2den minus them: the same SNP
-// with its alleles swapped) is not stored: its correlations are p's times the sign (DupLD, output.hpp), the values the
-// engine would compute. Candidates share a key: a 32-bit weighted sum of the minor-allele-oriented numerators, den and
-// the oriented sums; every hit is checked number by number against p, re-decoded when p is in an earlier batch.
-// Only the exact integer paths without missing data give r(x, copy) = +-r(x, p) bit for bit (with missing values the
-// denominator's product is evaluated in slot order), so a region with any SNP that has missing values or needs the
-// floating-point path keeps its copies (stored after all, "undone").
+// Copies found while decoding: the earlier SNP that each one repeats, and the sign.
 struct Dups {
-    vector<int32_t> rep;   // the earlier SNP whose numerators a copy repeats, or -1
-    vector<int8_t> sg;     // 1: the same numerators, -1: allele-swapped
+    vector<int32_t> rep;
+    vector<int8_t> sg;
     size_t count = 0;
     bool undone = false;
 };
@@ -273,13 +253,15 @@ static inline uint64_t mix64(uint64_t x) {
     x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull; x ^= x >> 27; x *= 0x94d049bb133111ebull;
     return x ^ (x >> 31);
 }
+// Hash key of a SNP's minor-allele numerators and sums, which a SNP
+// shares with its copies and its allele-swapped copies.
 static uint64_t copy_key(const Var& v, const SnpStats& s, const uint32_t* w, uint32_t wsum, size_t n) {
     if (s.na || s.mono || v.n_miss) return 0;
     const int32_t* k = v.k.data();
     uint32_t h = 0;
     for (size_t i = 0; i < n; i++) h += uint32_t(k[i]) * w[i];
     uint64_t sx = uint64_t(v.sx), sxx = uint64_t(v.sxx);
-    if (s.flip) {   // the same sums of 2den - k (modulo 2^32 / 2^64)
+    if (s.flip) {
         const uint64_t two = 2 * uint64_t(v.den);
         h = uint32_t(two) * wsum - h;
         sxx = two * two * uint64_t(n) - 2 * two * sx + sxx;
@@ -289,9 +271,8 @@ static uint64_t copy_key(const Var& v, const SnpStats& s, const uint32_t* w, uin
     return key ? key : 1;
 }
 
-// Decodes every SNP: statistics, copies, and the store. Normal mode stores all active SNPs (bit planes, dense panels,
-// sparse lists). Blocked mode (--memory) stores only the sparse SNPs, up to sparse_cap bytes of lists: the dense ones
-// are decoded block by block afterwards.
+// Decodes every SNP in batches, fills the statistics, finds copies and
+// stores the active SNPs (in blocked mode only the sparse ones).
 static void decode_all(const Source& src, size_t M, const Opts& o, vector<SnpStats>& st, DenseStore& ds, BitStore& bs,
                        bool& bits_mode, vector<vector<uint32_t>>& miss_lists, Dups* dd, size_t window,
                        bool blocked = false, size_t sparse_cap = 0) {
@@ -306,15 +287,14 @@ static void decode_all(const Source& src, size_t M, const Opts& o, vector<SnpSta
     vector<Var> vars(BATCH);
     vector<std::unique_ptr<ThreadCtx, void (*)(ThreadCtx*)>> ctx;
     for (int t = 0; t < nt; t++) ctx.push_back(src.make_ctx());
-    // density threshold for the sparse path (oriented non-zeros / samples); 0 disables (FASTLD_BSPARSE=0: not when blocked)
+    // Share of non-zero values below which a SNP is stored as a list (FASTLD_SPARSE, where 0 turns lists off).
     const double sparse_thr = (blocked && env_size("FASTLD_BSPARSE", 1) == 0) ? 0.0
                             : getenv("FASTLD_SPARSE") ? atof(getenv("FASTLD_SPARSE")) : 0.10;
     Placer placer{ds, st, n, nt, sparse_thr};
     size_t sp_bytes = 0;
     const bool prof = getenv("FASTLD_PROFILE") != nullptr;
     double t_dec = 0, t_place = 0, t_copy = 0;
-    // copies (dense batches only): per-sample weights of the key, the key per SNP of the batch, the SNP each key is
-    // checked against, and a Var for re-decoding it
+    // To find copies, a SNP is compared value by value with the last SNP that had the same hash key.
     bool copies_ok = dd != nullptr;
     vector<uint32_t> hw; uint32_t hw_sum = 0;
     vector<uint64_t> key(BATCH, 0);
@@ -328,6 +308,7 @@ static void decode_all(const Source& src, size_t M, const Opts& o, vector<SnpSta
     vector<size_t> js; vector<const int32_t*> ks;
     for (size_t b0 = 0; b0 < M; b0 += BATCH) {
         const size_t b1 = std::min(M, b0 + BATCH);
+        // Decode one batch in parallel.
         auto tq0 = Clock::now();
         const bool keys_now = copies_ok && !bits_mode;
 #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
@@ -339,6 +320,7 @@ static void decode_all(const Source& src, size_t M, const Opts& o, vector<SnpSta
         }
         t_dec += secs(tq0); tq0 = Clock::now();
         js.clear(); ks.clear();
+        // Collect the batch's active SNPs and their missing lists.
         bool all_hard = true;
         for (size_t j = b0; j < b1; j++) {
             if (st[j].na || st[j].mono) continue;
@@ -346,17 +328,20 @@ static void decode_all(const Source& src, size_t M, const Opts& o, vector<SnpSta
             js.push_back(j); ks.push_back(vars[j - b0].k.data());
             all_hard &= st[j].hard_d > 0;
         }
-        if (copies_ok)   // the region needs the missing-data or the floating-point path: no copies
+        // Copies need the integer path without missing values for the whole region.
+        if (copies_ok)
             for (size_t j : js) {
                 const uint64_t mk = 2 * uint64_t(st[j].den);
                 if (st[j].n_miss || st[j].bits > 14 || (size_t(INT32_MAX) / (mk * mk)) < 64) copies_ok = false;
             }
+        // Hard calls go to the bit-plane store while every SNP so far is one.
         if (bits_mode && all_hard) {
             for (size_t j : js) bs.add(j, vars[j - b0], st[j].hard_d);
             t_place += secs(tq0);
             continue;
         }
-        if (bits_mode) {   // first non-hard-call SNP: rebuild the stored ones exactly, in Z order
+        // At the first SNP that is not a hard call, the stored ones are rebuilt exactly into the dense store.
+        if (bits_mode) {
             bits_mode = false;
             vector<vector<int32_t>> kb(BATCH);
             for (size_t s0 = 0; s0 < bs.nslots; s0 += BATCH) {
@@ -371,7 +356,8 @@ static void decode_all(const Source& src, size_t M, const Opts& o, vector<SnpSta
             }
             bs.release();
         }
-        if (copies_ok) {   // drop the copies of earlier SNPs (Z order: p always precedes its copies)
+        // Leave out the SNPs that copy an earlier one within the window.
+        if (copies_ok) {
             auto tc = Clock::now();
             if (!keys_now) for (size_t j : js) key[j - b0] = copy_key(vars[j - b0], st[j], hw.data(), hw_sum, n);
             size_t w = 0;
@@ -381,7 +367,7 @@ static void decode_all(const Source& src, size_t M, const Opts& o, vector<SnpSta
                 if (key[j - b0]) {
                     auto it = seen.find(key[j - b0]);
                     if (it == seen.end()) seen.emplace(key[j - b0], (uint32_t)j);
-                    else if (j - it->second > window) it->second = (uint32_t)j;   // too far for the writers: j is checked against instead
+                    else if (j - it->second > window) it->second = (uint32_t)j;
                     else {
                         const size_t p = it->second;
                         const int32_t* kp;
@@ -405,7 +391,8 @@ static void decode_all(const Source& src, size_t M, const Opts& o, vector<SnpSta
             js.resize(w); ks.resize(w);
             t_copy += secs(tc);
         }
-        if (blocked) {   // only the sparse SNPs, while their lists fit sparse_cap (the others are dense: decoded per block)
+        // Blocked mode stores only the sparse SNPs, while their lists fit sparse_cap.
+        if (blocked) {
             size_t w = 0;
             for (size_t t = 0; t < js.size(); t++) {
                 const size_t j = js[t], b = 6 * size_t(st[j].nnz) + 12;
@@ -417,22 +404,22 @@ static void decode_all(const Source& src, size_t M, const Opts& o, vector<SnpSta
         placer.place(js, ks);
         t_place += secs(tq0);
     }
-    if (dd && dd->count && !copies_ok) {   // copies found before a SNP that needs another path: store them after all
+    // Copies found before the region lost the exact path are stored after all.
+    if (dd && dd->count && !copies_ok) {
         vector<uint32_t> L;
         for (size_t j = 0; j < M; j++) if (dd->rep[j] >= 0) { L.push_back((uint32_t)j); dd->rep[j] = -1; dd->sg[j] = 1; }
         dd->count = 0; dd->undone = true;
-        if (!blocked) decode_list(src, L, 0, L.size(), ds, st, nt);   // appended: the paths such regions take need no Z order
+        if (!blocked) decode_list(src, L, 0, L.size(), ds, st, nt);
     }
     if (bits_mode) ds.release();
-    // too few sparse SNPs do not pay for the extra pass over the dense store: fold them back
+    // A few sparse SNPs do not pay for their extra pass and go back into dense panels.
     if (!blocked && !bits_mode && ds.nsparse() && ds.nsparse() < env_size("FASTLD_SPARSE_MIN", 64) && !ds.float_mode) fold_sparse(ds, st);
     if (prof) fprintf(stderr, "profile: decode %.3f s (read+inflate %.3f, numerators %.3f, sums %.3f; thread-summed), placement %.3f s"
                       " (copies %.3f s)\n", t_dec, g_prof_inflate, g_prof_emit, g_prof_finish, t_place, t_copy);
 }
 
-// exact r with missing data (WP5 definition; all quantities in numerator units):
-//   num = n_i n_j C - n_i sx_j A_ij - n_j sx_i A_ji + sx_i sx_j n_ij,  V = n sxx - sx^2
-//   r = num / sqrt(n_i n_j V_i V_j)
+// Exact r for a pair with missing values: (n_i n_j C - n_i sx_j A_ij -
+// n_j sx_i A_ji + sx_i sx_j n_ij) / sqrt(n_i n_j V_i V_j).
 static inline double r_missing(__int128 C, __int128 Aij, __int128 Aji, __int128 nij, const SnpStats& a, const SnpStats& b, size_t n) {
     const __int128 ni = (__int128)(n - a.n_miss), nj = (__int128)(n - b.n_miss);
     const __int128 num = ni * nj * C - ni * b.sx * Aij - nj * a.sx * Aji + (__int128)a.sx * b.sx * nij;
@@ -440,7 +427,7 @@ static inline double r_missing(__int128 C, __int128 Aij, __int128 Aji, __int128 
     return double(num) / sqrt(double(ni) * double(nj) * double(Vi) * double(Vj));
 }
 
-// ------------------------------------------------------------------ hard-call path
+// Hard-call path: r for all pairs from bit-plane popcounts, in blocks of SNPs j.
 static std::unique_ptr<LDMatrix> ld_bits(const BitStore& bs, size_t M, const vector<SnpStats>& st, int nt) {
     auto T = std::make_unique<PackedTri>(M);
     const size_t ns = bs.nslots, n = bs.n;
@@ -449,14 +436,13 @@ static std::unique_ptr<LDMatrix> ld_bits(const BitStore& bs, size_t M, const vec
     info("Correlation path", string("exact hard-call bit planes (") + kname + "), " + std::to_string(ns) + " SNPs" +
                              (miss ? ", missing data exact" : ""));
     if (ns < 2) return T;
-    const size_t WC = std::max<size_t>(8, env_size("FASTLD_WC", 512) / 8 * 8);   // words per chunk
+    const size_t WC = std::max<size_t>(8, env_size("FASTLD_WC", 512) / 8 * 8);
     const size_t JBdef = std::max<size_t>(32, std::min<size_t>(64, (ns / (3 * size_t(nt)) + 7) / 8 * 8));
     const size_t JB = std::max<size_t>(8, env_size("FASTLD_BJB", JBdef));
     const size_t nblk = (ns + JB - 1) / JB;
     const __int128 nn = (__int128)n;
     vector<double> dV(ns);
     for (size_t s = 0; s < ns; s++) { const SnpStats& a = st[bs.slot2snp[s]]; dV[s] = double(nn * a.sxx - (__int128)a.sx * a.sx); }
-    // register-blocked 4x2 VPOPCNTDQ tile for regions without missing data
     const bool tile42 = !miss && kern == (ldk::BitsFn)ldk::bits_vpopcnt;
     const size_t WC2 = std::max<size_t>(8, env_size("FASTLD_WC2", 512) / 8 * 8);
     vector<uint64_t> zero_plane(bs.nw + 8, 0);
@@ -469,8 +455,9 @@ static std::unique_ptr<LDMatrix> ld_bits(const BitStore& bs, size_t M, const vec
         for (size_t bb = 0; bb < nblk; bb++) {
             const size_t blk = nblk - 1 - bb;
             const size_t J0 = blk * JB, J1 = std::min(ns, J0 + JB);
+            // Without missing data and with VPOPCNTDQ, tiles of 4 x 2 SNPs.
             if (tile42) {
-                const size_t rows = J1 - J0 + 2, ldo = (J1 + 3) / 4 * 4;   // j may start at an odd offset: tile row j+1 <= J1
+                const size_t rows = J1 - J0 + 2, ldo = (J1 + 3) / 4 * 4;
                 Lb.assign(rows * ldo, 0);
                 for (size_t w0 = 0; w0 < bs.nw; w0 += WC2) {
                     const size_t nwc = std::min(WC2, bs.nw - w0);
@@ -497,13 +484,14 @@ static std::unique_ptr<LDMatrix> ld_bits(const BitStore& bs, size_t M, const vec
                         const size_t si = bs.slot2snp[i];
                         const SnpStats& a = st[si];
                         const __int128 C = (__int128)a.hard_d * b.hard_d * Lb[(j - J0) * ldo + i];
-                        T->at(si, sj) = double(nn * C - (__int128)a.sx * b.sx) / sqrt(dV[i] * dV[j]);   // baseline formula
+                        T->at(si, sj) = double(nn * C - (__int128)a.sx * b.sx) / sqrt(dV[i] * dV[j]);
                     }
                 }
                 continue;
             }
-            if (miss && kern == (ldk::BitsFn)ldk::bits_vpopcnt) {   // register-blocked 2x2 tile with missing data
-                const size_t rows = J1 - J0 + 2, ldo = (J1 + 1) / 2 * 2;   // j may start at an odd offset: tile row j+1 <= J1
+            // With missing data and VPOPCNTDQ, tiles of 2 x 2 SNPs.
+            if (miss && kern == (ldk::BitsFn)ldk::bits_vpopcnt) {
+                const size_t rows = J1 - J0 + 2, ldo = (J1 + 1) / 2 * 2;
                 Lb.assign(rows * ldo * 4, 0);
                 for (size_t w0 = 0; w0 < bs.nw; w0 += WC2) {
                     const size_t nwc = std::min(WC2, bs.nw - w0);
@@ -540,6 +528,7 @@ static std::unique_ptr<LDMatrix> ld_bits(const BitStore& bs, size_t M, const vec
                 t_fin_b += omp_get_wtime() - tf0;
                 continue;
             }
+            // Otherwise one SNP j against up to 8 SNPs i per kernel call.
             Lb.assign((J1 - J0) * J1 * 4, 0);
             for (size_t w0 = 0; w0 < bs.nw; w0 += WC) {
                 const size_t nwc = std::min(WC, bs.nw - w0);
@@ -549,7 +538,7 @@ static std::unique_ptr<LDMatrix> ld_bits(const BitStore& bs, size_t M, const vec
                     for (int t = 0; t < g.NI; t++) { g.p1i[t] = bs.p1(i0 + t) + w0; g.p2i[t] = bs.p2(i0 + t) + w0; g.oi[t] = bs.o(i0 + t) + w0; }
                     for (size_t j = std::max(J0, i0 + 1); j < J1; j++) {
                         g.p1j = bs.p1(j) + w0; g.p2j = bs.p2(j) + w0; g.oj = bs.o(j) + w0;
-                        g.NI = (int)std::min<size_t>(std::min<size_t>(8, J1 - i0), j - i0);   // only i < j
+                        g.NI = (int)std::min<size_t>(std::min<size_t>(8, J1 - i0), j - i0);
                         g.out = &Lb[((j - J0) * J1 + i0) * 4];
                         kern(g, miss);
                     }
@@ -566,7 +555,7 @@ static std::unique_ptr<LDMatrix> ld_bits(const BitStore& bs, size_t M, const vec
                     const __int128 di = a.hard_d;
                     const __int128 C = di * dj * L[0];
                     double r;
-                    if (!a.n_miss && !b.n_miss) r = double(nn * C - (__int128)a.sx * b.sx) / sqrt(dV[i] * dV[j]);   // baseline formula
+                    if (!a.n_miss && !b.n_miss) r = double(nn * C - (__int128)a.sx * b.sx) / sqrt(dV[i] * dV[j]);
                     else r = r_missing(C, di * L[1], dj * L[2], L[3], a, b, n);
                     T->at(si, sj) = r;
                 }
@@ -577,28 +566,66 @@ static std::unique_ptr<LDMatrix> ld_bits(const BitStore& bs, size_t M, const vec
     return T;
 }
 
-// oriented representation of a sparse SNP: k = a + s * k'  (a = 2den, s = -1 if flipped)
+// A sparse SNP's numerators from its stored values: k = a + s k'.
 struct Orient { int64_t a, s, sxp; };
 static Orient orient(const SnpStats& x, size_t n) {
     if (!x.flip) return {0, 1, x.sx};
     const int64_t two = 2 * int64_t(x.den);
     return {two, -1, two * int64_t(n) - x.sx};
 }
+// r from the sum of products C by LDstore's formula.
 static inline double r_from_C(__int128 nn, __int128 C, const SnpStats& a, const SnpStats& b, double dVa, double dVb) {
     const __int128 num = nn * C - (__int128)a.sx * b.sx;
     return double(num) / sqrt(dVa * dVb);
 }
 
-// dense x sparse pairs: D_ui = sum_s k_i[s] * k'_u[s] over the non-zeros of sparse u
+// Adds the products of the sparse SNPs u0 to u1-1 with the dense lanes of panels p0 to p1-1
+// into D64, in sample chunks that keep a group of panels in the L2 cache.
+static void ds_block(const DenseStore& ds, size_t u0, size_t u1, size_t p0, size_t p1, uint64_t maxk, ldk::SparseFn kern,
+                     vector<int32_t>& D32, vector<int64_t>& D64, vector<uint64_t>& cur, vector<uint64_t>& endp) {
+    const size_t n = ds.n, nu = u1 - u0, np = p1 - p0, W = np * 16;
+    D64.assign(nu * W, 0);
+    if (!nu || !np) return;
+    D32.assign(nu * W, 0);
+    const size_t F = std::max<size_t>(2, size_t(INT32_MAX) / (maxk * maxk)) / 2 * 2;
+    const size_t PG = std::max<size_t>(1, env_size("FASTLD_SPG", 24));
+    const size_t sqc = std::min<size_t>(1024, std::max<size_t>(64, ldk::cpu().l2 * 3 / 4 / (PG * 64)));
+    const size_t CS = std::min(F, 2 * std::max<size_t>(1, env_size("FASTLD_SQC", sqc)));
+    cur.assign(ds.sp_off.begin() + u0, ds.sp_off.begin() + u1); endp.resize(nu);
+    size_t since = 0;
+    for (size_t cs = 0; cs < n; cs += CS) {
+        const size_t ce = std::min(n, cs + CS);
+        // Move the int32 partial sums to int64 before they could overflow.
+        if (since + (ce - cs) > F) {
+            for (size_t x = 0; x < nu * W; x++) { D64[x] += D32[x]; D32[x] = 0; }
+            since = 0;
+        }
+        for (size_t u = 0; u < nu; u++) {
+            uint64_t e = cur[u]; const uint64_t lim = ds.sp_off[u0 + u + 1];
+            while (e < lim && ds.sp_idx[e] < ce) e++;
+            endp[u] = e;
+        }
+        for (size_t pg = 0; pg < np; pg += PG) {
+            const int npg = (int)std::min(PG, np - pg);
+            const int16_t* G = ds.panel(p0 + pg);
+            for (size_t u = 0; u < nu; u++) {
+                const size_t cnt = endp[u] - cur[u];
+                if (cnt) kern(npg, G, ds.pstride, &ds.sp_idx[cur[u]], &ds.sp_val[cur[u]], cnt, &D32[u * W + pg * 16]);
+            }
+        }
+        cur = endp;
+        since += ce - cs;
+    }
+    for (size_t x = 0; x < nu * W; x++) D64[x] += D32[x];
+}
+
+// Computes r for every dense x sparse pair.
 static void ld_dense_sparse(const DenseStore& ds, const vector<SnpStats>& st, PackedTri& T, int nt, uint64_t maxk,
                             const vector<double>& dVd, const vector<double>& dVs) {
     const size_t Md = ds.nslots, Ms = ds.nsparse(), n = ds.n;
     if (!Md || !Ms) return;
     const size_t np = (Md + 15) / 16, W = np * 16;
     ldk::SparseFn kern = ldk::pick_sparse();
-    const size_t F = std::max<size_t>(2, size_t(INT32_MAX) / (maxk * maxk)) / 2 * 2;   // samples between int32 flushes
-    const size_t CS = std::min(F, 2 * env_size("FASTLD_SQC", 1024));            // samples per chunk
-    const size_t PG = std::max<size_t>(1, env_size("FASTLD_SPG", 24));           // panels per group
     const size_t UB = std::max<size_t>(8, std::min<size_t>(Ms, (size_t(48) << 20) / (W * 12)));
     const size_t nub = (Ms + UB - 1) / UB;
     const __int128 nn = (__int128)n;
@@ -608,32 +635,7 @@ static void ld_dense_sparse(const DenseStore& ds, const vector<SnpStats>& st, Pa
 #pragma omp for schedule(dynamic, 1)
         for (size_t ub = 0; ub < nub; ub++) {
             const size_t u0 = ub * UB, u1 = std::min(Ms, u0 + UB), nu = u1 - u0;
-            D32.assign(nu * W, 0); D64.assign(nu * W, 0);
-            cur.assign(ds.sp_off.begin() + u0, ds.sp_off.begin() + u1); endp.resize(nu);
-            size_t since = 0;
-            for (size_t cs = 0; cs < n; cs += CS) {
-                const size_t ce = std::min(n, cs + CS);
-                if (since + (ce - cs) > F) {   // flush int32 partials before they could overflow
-                    for (size_t x = 0; x < nu * W; x++) { D64[x] += D32[x]; D32[x] = 0; }
-                    since = 0;
-                }
-                for (size_t u = 0; u < nu; u++) {
-                    uint64_t e = cur[u], lim = ds.sp_off[u0 + u + 1];
-                    while (e < lim && ds.sp_idx[e] < ce) e++;
-                    endp[u] = e;
-                }
-                for (size_t pg = 0; pg < np; pg += PG) {
-                    const int npg = (int)std::min(PG, np - pg);
-                    const int16_t* G = ds.panel(pg);
-                    for (size_t u = 0; u < nu; u++) {
-                        const size_t cnt = endp[u] - cur[u];
-                        if (cnt) kern(npg, G, ds.pstride, &ds.sp_idx[cur[u]], &ds.sp_val[cur[u]], cnt, &D32[u * W + pg * 16]);
-                    }
-                }
-                cur = endp;
-                since += ce - cs;
-            }
-            for (size_t x = 0; x < nu * W; x++) D64[x] += D32[x];
+            ds_block(ds, u0, u1, 0, np, maxk, kern, D32, D64, cur, endp);
             for (size_t u = 0; u < nu; u++) {
                 const size_t su = ds.sp_snp[u0 + u];
                 const SnpStats& b = st[su];
@@ -641,7 +643,7 @@ static void ld_dense_sparse(const DenseStore& ds, const vector<SnpStats>& st, Pa
                 for (size_t i = 0; i < Md; i++) {
                     const size_t si = ds.slot2snp[i];
                     const SnpStats& a = st[si];
-                    const __int128 C = (__int128)ob.a * a.sx + (__int128)ob.s * D64[u * W + i];   // sum k_i k_u, original orientation
+                    const __int128 C = (__int128)ob.a * a.sx + (__int128)ob.s * D64[u * W + i];
                     const double r = r_from_C(nn, C, a, b, dVd[i], dVs[u0 + u]);
                     if (si < su) T.at(si, su) = r; else T.at(su, si) = r;
                 }
@@ -650,7 +652,7 @@ static void ld_dense_sparse(const DenseStore& ds, const vector<SnpStats>& st, Pa
     }
 }
 
-// sparse x sparse pairs: row-wise outer products over a CSR copy, blocked over j
+// Computes r for every sparse x sparse pair from per-sample products over a by-sample copy of the lists.
 static void ld_sparse_sparse(const DenseStore& ds, const vector<SnpStats>& st, PackedTri& T, int nt, const vector<double>& dVs) {
     const size_t Ms = ds.nsparse(), n = ds.n;
     if (Ms < 2) return;
@@ -703,51 +705,10 @@ static void ld_sparse_sparse(const DenseStore& ds, const vector<SnpStats>& st, P
     }
 }
 
-// ------------------------------------------------------------------ blocked mode with sparse SNPs
-// dense x sparse products for the sparse SNPs u0..u1-1 and the dense lanes of panels p0..p1-1 (ld_dense_sparse's
-// sample-chunked loop): D64[(u - u0) * W + l] = sum over the non-zeros s of u of k_l[s] * k'_u[s], W = 16 (p1 - p0)
-static void ds_block(const DenseStore& ds, size_t u0, size_t u1, size_t p0, size_t p1, uint64_t maxk, ldk::SparseFn kern,
-                     vector<int32_t>& D32, vector<int64_t>& D64, vector<uint64_t>& cur, vector<uint64_t>& endp) {
-    const size_t n = ds.n, nu = u1 - u0, np = p1 - p0, W = np * 16;
-    D64.assign(nu * W, 0);
-    if (!nu || !np) return;
-    D32.assign(nu * W, 0);
-    const size_t F = std::max<size_t>(2, size_t(INT32_MAX) / (maxk * maxk)) / 2 * 2;   // samples between int32 flushes
-    const size_t CS = std::min(F, 2 * env_size("FASTLD_SQC", 1024));            // samples per chunk
-    const size_t PG = std::max<size_t>(1, env_size("FASTLD_SPG", 24));           // panels per group
-    cur.assign(ds.sp_off.begin() + u0, ds.sp_off.begin() + u1); endp.resize(nu);
-    size_t since = 0;
-    for (size_t cs = 0; cs < n; cs += CS) {
-        const size_t ce = std::min(n, cs + CS);
-        if (since + (ce - cs) > F) {   // flush int32 partials before they could overflow
-            for (size_t x = 0; x < nu * W; x++) { D64[x] += D32[x]; D32[x] = 0; }
-            since = 0;
-        }
-        for (size_t u = 0; u < nu; u++) {
-            uint64_t e = cur[u]; const uint64_t lim = ds.sp_off[u0 + u + 1];
-            while (e < lim && ds.sp_idx[e] < ce) e++;
-            endp[u] = e;
-        }
-        for (size_t pg = 0; pg < np; pg += PG) {
-            const int npg = (int)std::min(PG, np - pg);
-            const int16_t* G = ds.panel(p0 + pg);
-            for (size_t u = 0; u < nu; u++) {
-                const size_t cnt = endp[u] - cur[u];
-                if (cnt) kern(npg, G, ds.pstride, &ds.sp_idx[cur[u]], &ds.sp_val[cur[u]], cnt, &D32[u * W + pg * 16]);
-            }
-        }
-        cur = endp;
-        since += ce - cs;
-    }
-    for (size_t x = 0; x < nu * W; x++) D64[x] += D32[x];
-}
-
-// One pass of blocked mode writes r(x, y) for every x in its Z range [seg0, seg1) and y > x, into column y's segment
-// [seg0, min(y, seg1)): the dense x of the stored block and the range's sparse x (sparse lists u0..u1-1, Z order).
+// One pass of blocked mode: the Z range [seg0, seg1) whose rows it writes, and the sparse SNPs u0 to u1-1 inside it.
 struct BlockRange { size_t seg0, seg1, u0, u1; };
 
-// the columns of the sparse SNPs y >= u0 (Z order) for one pass: dense x of the stored block (slots 0..nA-1) and
-// sparse x of the range, x < y
+// Blocked mode: writes the columns of the sparse SNPs for one pass, from dense x sparse and sparse x sparse products.
 static void sparse_columns(const DenseStore& ds, size_t nA, const vector<SnpStats>& st, const BlockRange& bx, uint64_t maxk,
                            FileTri& F, int nt) {
     const size_t Ms = ds.nsparse(), n = ds.n, u0 = bx.u0, nx = bx.u1 - bx.u0, seg0 = bx.seg0;
@@ -759,7 +720,6 @@ static void sparse_columns(const DenseStore& ds, size_t nA, const vector<SnpStat
     for (size_t u = 0; u < Ms; u++) { const SnpStats& a = st[ds.sp_snp[u]]; dVs[u] = double(nn * a.sxx - (__int128)a.sx * a.sx); }
     vector<Orient> O(Ms);
     for (size_t u = 0; u < Ms; u++) O[u] = orient(st[ds.sp_snp[u]], n);
-    // the range's sparse SNPs per sample (CSR): local index x - u0 and oriented value, ascending x
     vector<uint64_t> rp(n + 1, 0);
     for (size_t x = u0; x < bx.u1; x++) for (uint64_t t = ds.sp_off[x]; t < ds.sp_off[x + 1]; t++) rp[ds.sp_idx[t] + 1]++;
     for (size_t s = 0; s < n; s++) rp[s + 1] += rp[s];
@@ -769,7 +729,7 @@ static void sparse_columns(const DenseStore& ds, size_t nA, const vector<SnpStat
         for (size_t x = u0; x < bx.u1; x++)
             for (uint64_t t = ds.sp_off[x]; t < ds.sp_off[x + 1]; t++) { const uint64_t p = pos[ds.sp_idx[t]]++; cx[p] = uint32_t(x - u0); cv[p] = ds.sp_val[t]; }
     }
-    const size_t UB = 64;   // sparse columns per chunk (the memory model counts 64 x (A + 16) x 12 bytes per thread)
+    const size_t UB = 64;
     const size_t nch = (Ms - u0 + UB - 1) / UB;
 #pragma omp parallel num_threads(nt)
     {
@@ -778,8 +738,8 @@ static void sparse_columns(const DenseStore& ds, size_t nA, const vector<SnpStat
 #pragma omp for schedule(dynamic, 1)
         for (size_t c = 0; c < nch; c++) {
             const size_t y0 = u0 + c * UB, y1 = std::min(Ms, y0 + UB), ny = y1 - y0;
-            ds_block(ds, y0, y1, 0, npA, maxk, kern, D32, D64, cur, endp);           // dense x of the block
-            Cs.assign(ny * nx, 0);                                                   // sparse x of the range, x < y
+            ds_block(ds, y0, y1, 0, npA, maxk, kern, D32, D64, cur, endp);
+            Cs.assign(ny * nx, 0);
             for (size_t y = y0; y < y1; y++) {
                 int64_t* cs = &Cs[(y - y0) * nx];
                 for (uint64_t t = ds.sp_off[y]; t < ds.sp_off[y + 1]; t++) {
@@ -795,7 +755,7 @@ static void sparse_columns(const DenseStore& ds, size_t nA, const vector<SnpStat
                 for (size_t i = 0; i < nA; i++) {
                     const size_t zi = ds.slot2snp[i];
                     if (zi >= zy) break;
-                    const __int128 C = (__int128)oy.a * st[zi].sx + (__int128)oy.s * D64[(y - y0) * W + i];   // sum k_i k_y
+                    const __int128 C = (__int128)oy.a * st[zi].sx + (__int128)oy.s * D64[(y - y0) * W + i];
                     colbuf[zi - seg0] = r_from_C(nn, C, st[zi], b, dVd[i], dVs[y]);
                 }
                 for (size_t x = u0; x < bx.u1 && x < y; x++) {
@@ -810,10 +770,8 @@ static void sparse_columns(const DenseStore& ds, size_t nA, const vector<SnpStat
     }
 }
 
-// ------------------------------------------------------------------ exact integer path
-// Exact integer LD for the slots of ds. Normal mode: T != nullptr, all pairs (plus sparse pairs).
-// Blocked (--memory) mode: F != nullptr, only pairs with slot j >= jstart and slot i < ilimit; column j gets the
-// segment [seg0, min(j, seg1)) of the pass's range bx, with the range's sparse SNPs (bx->u0..u1-1) filled in.
+// Exact integer path over the dense store: all pairs into the
+// triangle T, or one pass of blocked mode into the file F.
 static void ld_integer_core(const DenseStore& ds, size_t M, const vector<SnpStats>& st, int nt,
                             const vector<vector<uint32_t>>& miss_lists, PackedTri* T, FileTri* F,
                             size_t jstart, size_t ilimit, const BlockRange* bx = nullptr) {
@@ -830,8 +788,9 @@ static void ld_integer_core(const DenseStore& ds, size_t M, const vector<SnpStat
         const SnpStats& a = st[ds.sp_snp[u]];
         dVs[u] = double((__int128)n * a.sxx - (__int128)a.sx * a.sx);
     }
+    // Sample pairs per kernel call are capped so that the int32 sums cannot overflow.
     const size_t maxq = std::max<size_t>(1, (size_t(INT32_MAX) / (maxk * maxk)) / 2);
-    // missing data (exact, WP5): per-slot missing lists, per-sample lists of slots missing there
+    // With missing data, list the missing samples of each SNP and the SNPs missing at each sample.
     bool has_missing = false;
     for (size_t s = 0; s < ns; s++) has_missing |= st[ds.slot2snp[s]].n_miss > 0;
     vector<const vector<uint32_t>*> ML(ns, nullptr);
@@ -846,13 +805,14 @@ static void ld_integer_core(const DenseStore& ds, size_t M, const vector<SnpStat
         for (size_t i = 0; i < n; i++) mrp[i + 1] += mrp[i];
         mcol.resize(mrp[n]);
         vector<uint64_t> pos(mrp.begin(), mrp.end() - 1);
-        for (size_t s = 0; s < ns; s++) for (uint32_t i : *ML[s]) mcol[pos[i]++] = (uint32_t)s;   // slots ascending per sample
+        for (size_t s = 0; s < ns; s++) for (uint32_t i : *ML[s]) mcol[pos[i]++] = (uint32_t)s;
     }
     const size_t QC = std::min(env_size("FASTLD_QC", 256), maxq);
-    // j-block width: large for single-thread A reuse, but ~3 blocks per thread for load balance
+    // Block sizes: SNPs j per block with about three blocks per thread, and i-panels that fit 3/4 of the L2 cache.
     const size_t JBdef = std::max<size_t>(64, std::min<size_t>(512, (ns / (3 * size_t(nt)) + 15) / 16 * 16));
     const size_t JB = std::max<size_t>(16, env_size("FASTLD_JB", has_missing ? std::min<size_t>(JBdef, 256) : JBdef) / 16 * 16);
-    const size_t IB = std::max<size_t>(3, env_size("FASTLD_IB", 48) / 3 * 3);   // i-panels per L2 block
+    const size_t ib_fit = std::min<size_t>(48, std::max<size_t>(6, ldk::cpu().l2 * 3 / 4 / (std::max<size_t>(QC, 1) * 64)));
+    const size_t IB = std::max<size_t>(3, env_size("FASTLD_IB", ib_fit) / 3 * 3);
     const int ORDER = (int)env_size("FASTLD_ORDER", 1);
     const size_t js0 = jstart / 16 * 16;
     const size_t nblk = ns > js0 ? (ns - js0 + JB - 1) / JB : 0;
@@ -863,8 +823,7 @@ static void ld_integer_core(const DenseStore& ds, size_t M, const vector<SnpStat
         dV[s] = double(nn * a.sxx - (__int128)a.sx * a.sx);
     }
     const bool prof = getenv("FASTLD_PROFILE") != nullptr;
-    // sparse pairs first: afterwards the dense blocks are the last users of the dense panels,
-    // which are then released block by block (highest j first) while the triangle fills
+    // Sparse pairs first, so that the dense panels can be released block by block while the triangle fills.
     if (T) {
         auto t1 = Clock::now();
         ld_dense_sparse(ds, st, *T, nt, maxk, dV, dVs);
@@ -874,13 +833,12 @@ static void ld_integer_core(const DenseStore& ds, size_t M, const vector<SnpStat
                           std::chrono::duration<double>(t2 - t1).count(), secs(t2));
     }
     if (prof && T) fprintf(stderr, "profile: before dense blocks: triangle resident %zu MB, rss %ld MB\n", resident_mb(T->T, T->bytes), rss_mb());
-    // panel p is read as an i-panel only by blocks b >= floor(16p/JB) (and as j-panel by its own
-    // block): once all blocks >= f are done, panels >= f*JB/16 can be dropped (MADV_DONTNEED)
     const bool release = T && jstart == 0 && env_size("FASTLD_NOFREE", 0) == 0;
     vector<uint8_t> done(nblk, 0);
     size_t frontier = nblk;
     const size_t page = 4096, total_bytes = ((ns + 15) / 16) * ds.pstride * sizeof(int16_t);
     size_t freed_from = (total_bytes + page - 1) / page * page;
+    // Releases the panels that no remaining block reads.
     auto release_done = [&](size_t blk) {
         if (!release) return;
 #pragma omp critical(ldk_release)
@@ -903,22 +861,21 @@ static void ld_integer_core(const DenseStore& ds, size_t M, const vector<SnpStat
         struct Def { size_t x, y; double r; };
         vector<Def> deferred;
         vector<double> colbuf;
-        vector<int32_t> D32; vector<int64_t> Dsx; vector<uint64_t> cur, endp;   // blocked mode: the range's sparse SNPs
+        vector<int32_t> D32; vector<int64_t> Dsx; vector<uint64_t> cur, endp;
 #pragma omp for schedule(dynamic, 1)
         for (size_t bb = 0; bb < nblk; bb++) {
             double tp0 = prof ? omp_get_wtime() : 0;
-            const size_t blk = nblk - 1 - bb;                 // largest blocks first
+            const size_t blk = nblk - 1 - bb;
             const size_t J0 = js0 + blk * JB, J1 = std::min(ns, J0 + JB);
-            const size_t J1r = (J1 + 7) / 8 * 8;              // j-subs of 8 (padding lanes are zero)
+            const size_t J1r = (J1 + 7) / 8 * 8;
             const size_t nI = (J1 + 15) / 16, ldL = nI * 16;
-            const size_t IL = std::min(J1, ilimit), nIi = (IL + 15) / 16;   // i-side: slots < IL
+            const size_t IL = std::min(J1, ilimit), nIi = (IL + 15) / 16;
             if (prof) fprintf(stderr, "profile: block %zu start rss %ld MB\n", blk, rss_mb());
             Lb.assign((J1r - J0) * ldL, 0);
             if (prof) fprintf(stderr, "profile: block %zu Lb (%zu MB) rss %ld MB\n", blk, Lb.size() * 8 >> 20, rss_mb());
             double tp1 = prof ? omp_get_wtime() : 0;
+            // Kernel loop: sample chunk, i-block that fits the L2 cache, 8 SNPs j, groups of 3 panels.
             if (ORDER == 1) {
-                // BLIS-like order: sample chunk (QC pairs) -> i-block (IB panels, in L2) -> j-sub of 8
-                // SNPs (QC lines, in L1) -> i-groups of 3 panels -> kernel
                 for (size_t q0 = 0; q0 < ds.npair; q0 += QC) {
                     const size_t nq = std::min(QC, ds.npair - q0);
                     for (size_t ib = 0; ib < nIi; ib += IB) {
@@ -926,7 +883,7 @@ static void ld_integer_core(const DenseStore& ds, size_t M, const vector<SnpStat
                         for (size_t js = J0; js < J1r; js += 8) {
                             const int16_t* B = ds.panel(js / 16) + q0 * 32 + (js % 16) * 2;
                             for (size_t ig = ib; ig < ie; ig += 3) {
-                                if (ig * 16 >= js + 8) break;     // this and later groups are all above j
+                                if (ig * 16 >= js + 8) break;
                                 const int IP = (int)std::min<size_t>(3, ie - ig);
                                 kern(IP, ds.panel(ig) + q0 * 32, ds.pstride, B, nq, &Lb[(js - J0) * ldL + ig * 16], ldL);
                             }
@@ -934,8 +891,7 @@ static void ld_integer_core(const DenseStore& ds, size_t M, const vector<SnpStat
                     }
                 }
             } else {
-                // i-group outer: sample chunk -> i-group of 3 panels (3*QC lines, L1 for small QC)
-                // -> every j-sub of the block (from L2)
+                // The other order, with the i-group outside (FASTLD_ORDER=0).
                 for (size_t q0 = 0; q0 < ds.npair; q0 += QC) {
                     const size_t nq = std::min(QC, ds.npair - q0);
                     for (size_t ig = 0; ig < nIi; ig += 3) {
@@ -950,10 +906,8 @@ static void ld_integer_core(const DenseStore& ds, size_t M, const vector<SnpStat
             }
             double tp2 = prof ? omp_get_wtime() : 0;
             if (prof) fprintf(stderr, "profile: block %zu kernel done rss %ld MB\n", blk, rss_mb());
-            // missing-data terms for this block:
-            //   X1[j][i] = sum over s in M_j of k_i[s]   (A_ij = sx_i - X1)
-            //   X2[i][j] = sum over s in M_i of k_j[s]   (A_ji = sx_j - X2)
-            //   NB[j][i] = |M_i intersect M_j|
+            // Missing-data sums of this block: X1 and X2 hold one SNP's sum over the
+            // other's missing samples, NB the samples missing in both.
             const size_t pb0 = J0 / 16, npb = (J1 + 15) / 16 - pb0, ld2 = npb * 16;
             if (has_missing) {
                 X1.assign((J1 - J0) * ldL, 0); X2.assign(J1 * ld2, 0); NB.assign((J1 - J0) * J1, 0);
@@ -972,17 +926,18 @@ static void ld_integer_core(const DenseStore& ds, size_t M, const vector<SnpStat
                     }
                 }
             }
-            // r for slot pairs i < j, j in this block
+            // r for the slot pair i < j.
             auto r_pair = [&](size_t i, size_t j, const SnpStats& a, const SnpStats& b) {
                 if (!a.n_miss && !b.n_miss) {
                     const __int128 num = nn * Lb[(j - J0) * ldL + i] - (__int128)a.sx * b.sx;
-                    return double(num) / sqrt(dV[i] * dV[j]);                        // baseline formula
+                    return double(num) / sqrt(dV[i] * dV[j]);
                 }
                 const __int128 Aij = a.sx - X1[(j - J0) * ldL + i], Aji = b.sx - X2[i * ld2 + (j - pb0 * 16)];
                 const __int128 nij = (__int128)n - a.n_miss - b.n_miss + NB[(j - J0) * J1 + i];
                 return r_missing(Lb[(j - J0) * ldL + i], Aij, Aji, nij, a, b, n);
             };
-            if (F) {   // blocked mode: column sj gets [seg0, min(sj, seg1)): dense slots i < ilimit, the range's sparse SNPs
+            // Blocked mode: write each column's segment, from the dense SNPs and the range's sparse SNPs.
+            if (F) {
                 const size_t seg0 = bx->seg0, nx = bx->u1 - bx->u0, l0 = J0 / 16 * 16, W = (J1 + 15) / 16 * 16 - l0;
                 if (nx) ds_block(ds, bx->u0, bx->u1, J0 / 16, (J1 + 15) / 16, maxk, skern, D32, Dsx, cur, endp);
                 for (size_t j = std::max(J0, jstart); j < J1; j++) {
@@ -995,20 +950,20 @@ static void ld_integer_core(const DenseStore& ds, size_t M, const vector<SnpStat
                         const size_t zx = ds.sp_snp[bx->u0 + x];
                         if (zx >= sj) break;
                         const Orient ox = orient(st[zx], n);
-                        const __int128 C = (__int128)ox.a * b.sx + (__int128)ox.s * Dsx[x * W + (j - l0)];   // sum k_j k_x
+                        const __int128 C = (__int128)ox.a * b.sx + (__int128)ox.s * Dsx[x * W + (j - l0)];
                         colbuf[zx - seg0] = r_from_C(nn, C, b, st[zx], dV[j], dVs[bx->u0 + x]);
                     }
                     F->put(sj, seg0, colbuf.data(), e - seg0);
                 }
             } else {
+                // Normal mode: fill the triangle, deferring the pairs of a
+                // folded-back SNP whose column belongs to another block.
                 for (size_t i = 0; i + 1 < J1; i++) {
                     const size_t si = ds.slot2snp[i];
                     const SnpStats& a = st[si];
                     for (size_t j = std::max(J0, i + 1); j < J1; j++) {
                         const size_t sj = ds.slot2snp[j];
                         const double r = r_pair(i, j, a, st[sj]);
-                        // slots are in Z order except for folded-back SNPs (appended): pairs whose column
-                        // is not j's are deferred so the triangle fills strictly block by block
                         if (si < sj) T->at(si, sj) = r; else deferred.push_back({sj, si, r});
                     }
                 }
@@ -1025,7 +980,7 @@ static void ld_integer_core(const DenseStore& ds, size_t M, const vector<SnpStat
             if (prof) fprintf(stderr, "profile: after release rss %ld MB\n", rss_mb());
         }
 #pragma omp barrier
-        for (const Def& d : deferred) T->at(d.x, d.y) = d.r;   // all blocks done; distinct pairs per thread (normal mode only)
+        for (const Def& d : deferred) T->at(d.x, d.y) = d.r;
     }
     if (prof) fprintf(stderr, "profile: buffer setup %.3f s, multiply loop %.3f s, finalize (r) %.3f s  [QC=%zu JB=%zu IB=%zu]\n", t_zero, t_kern, t_fin, QC, JB, IB);
 }
@@ -1037,7 +992,7 @@ static std::unique_ptr<LDMatrix> ld_integer(const DenseStore& ds, size_t M, cons
     return T;
 }
 
-// ------------------------------------------------------------------ floating-point path (BLAS dsyrk)
+// Floating-point path: standardised dosages in sample chunks through BLAS dsyrk, with missing values set to the mean.
 static std::unique_ptr<LDMatrix> ld_double(const DenseStore& ds, size_t M, const vector<SnpStats>& st,
                                            const vector<vector<uint32_t>>& miss_lists, const Opts& o) {
     const int nt = o.n_threads;
@@ -1050,9 +1005,9 @@ static std::unique_ptr<LDMatrix> ld_double(const DenseStore& ds, size_t M, const
     for (size_t u = 0; u < ds.nsparse(); u++) snp2sp[ds.sp_snp[u]] = (int32_t)u;
     vector<uint64_t> spcur(ds.sp_off.begin(), ds.sp_off.end() - (ds.sp_off.empty() ? 0 : 1));
     size_t S = o.chunk ? o.chunk : std::max<size_t>(256, std::min<size_t>(4096, (size_t(256) << 20) / (8 * std::max<size_t>(M, 1))));
-    S = std::min(S + (S & 1), std::max<size_t>(n + (n & 1), 2));   // even, so chunks start on a sample pair
+    S = std::min(S + (S & 1), std::max<size_t>(n + (n & 1), 2));
     vector<double> Z(S * M);
-    vector<size_t> mpos(M, 0);   // cursor into each missing list
+    vector<size_t> mpos(M, 0);
     for (size_t a = 0; a < n; a += S) {
         const size_t s = std::min(S, n - a);
 #pragma omp parallel for num_threads(nt) schedule(static)
@@ -1060,7 +1015,7 @@ static std::unique_ptr<LDMatrix> ld_double(const DenseStore& ds, size_t M, const
             double* z = &Z[j * s];
             const int32_t slot = snp2slot[j];
             const double mu = st[j].mean, is = st[j].inv_sd;
-            if (snp2sp[j] >= 0) {   // sparse SNP: k = a + s*k' (no missing values by construction)
+            if (snp2sp[j] >= 0) {
                 const int32_t u = snp2sp[j];
                 const Orient ou = orient(st[j], n);
                 const double base = (double(ou.a) - mu) * is;
@@ -1080,7 +1035,7 @@ static std::unique_ptr<LDMatrix> ld_double(const DenseStore& ds, size_t M, const
             }
             const auto& ml = miss_lists[j];
             size_t& c = mpos[j];
-            while (c < ml.size() && ml[c] < a + s) { z[ml[c] - a] = 0.0; c++; }   // mean imputation
+            while (c < ml.size() && ml[c] < a + s) { z[ml[c] - a] = 0.0; c++; }
         }
         cblas_dsyrk(CblasColMajor, CblasUpper, CblasTrans, (int)M, (int)s, 1.0, Z.data(), (int)s, 1.0, R.data(), (int)M);
     }
@@ -1089,7 +1044,7 @@ static std::unique_ptr<LDMatrix> ld_double(const DenseStore& ds, size_t M, const
     return Rm;
 }
 
-// ------------------------------------------------------------------ memory model and --memory
+// Bytes needed by each part of a run.
 struct MemModel { double base, dense, tri, batch, lb, writer; };
 static MemModel mem_model(size_t n, size_t M, int nt) {
     MemModel m;
@@ -1103,7 +1058,7 @@ static MemModel mem_model(size_t n, size_t M, int nt) {
     m.writer = rows * double(M) * (8.0 + 16.0);
     return m;
 }
-// expected peak of the normal path (dense store released while the triangle fills)
+// Expected peak memory of the normal path.
 static double peak_normal(const MemModel& m, size_t M) {
     const double decode = m.dense + m.batch;
     const double compute = std::max(m.dense, m.tri) + m.lb + std::min(m.tri, 512.0 * 8.0 * double(M));
@@ -1111,20 +1066,16 @@ static double peak_normal(const MemModel& m, size_t M) {
     return m.base + std::max(decode, std::max(compute, write));
 }
 
-// --memory: integer path over blocks of dense SNPs; the LD matrix is kept in a temporary file. The sparse SNPs stay in
-// memory as lists for the whole run: each pass X stores one block of dense SNPs (A of them), streams the later dense
-// SNPs past it (B at a time), and writes every r(x, y) whose x lies in its Z range [start_X, start_X+1) (the block's
-// dense SNPs and the sparse ones among them): dense columns from the kernel plus dense x sparse products, sparse
-// columns from dense x sparse and sparse x sparse products.
+// --memory: computes the matrix block by block of dense SNPs into a
+// temporary file, with the sparse SNPs kept in memory as lists.
 static std::unique_ptr<LDMatrix> compute_ld_blocked(const Source& src, size_t M, const Opts& o, vector<SnpStats>& st,
                                                     Timing& tm, double limit, const MemModel& mm) {
     const int nt = o.n_threads;
     const size_t n = src.n_samples();
     const double per_snp = 4.0 * double((n + 1) / 2);
-    const size_t B = std::max<size_t>(8, env_size("FASTLD_MEM_B", 256));   // test override
-    const bool forced = getenv("FASTLD_MEM_A") != nullptr;                  // test override of A (and of the checks)
-    // compute phase: sparse lists (and one pass's copy) + store (A+B slots) + decode batch + block buffers
-    // (nt * B * (A+B) * 8 * ~2); write phase (store freed): writer buffers only. Solve the compute phase for A.
+    const size_t B = std::max<size_t>(8, env_size("FASTLD_MEM_B", 256));
+    const bool forced = getenv("FASTLD_MEM_A") != nullptr;
+    // Solve the memory limit for the block size A.
     const double fixed = mm.base + mm.batch;
     const double per_slot = per_snp + double(nt) * double(B) * 8.0 * 2.0;
     if (limit < mm.base + mm.writer && !forced)
@@ -1134,8 +1085,7 @@ static std::unique_ptr<LDMatrix> compute_ld_blocked(const Source& src, size_t M,
         die("--memory " + gb(o.memory_gb * 1e9) + " cannot be met: at least " + gb(fixed + per_slot * (64 + B)) +
             " are needed for " + std::to_string(n) + " samples");
 
-    // copies: the writers keep a representative's row while its copies follow, so a copy is taken only within `window`
-    // SNPs of its representative, which bounds those rows by the memory the write phase leaves
+    // A copy is taken only within a window of its original, which bounds the rows that the writers keep.
     const double keep_room = std::max(0.0, (limit - mm.base - mm.writer) / 2);
     const size_t window = std::max<size_t>(16, std::min<size_t>(M, size_t(keep_room / (8.0 * double(std::max<size_t>(M, 1))))));
     const bool want = env_size("FASTLD_COPIES", 1) != 0;
@@ -1144,13 +1094,15 @@ static std::unique_ptr<LDMatrix> compute_ld_blocked(const Source& src, size_t M,
     DenseStore ds; BitStore bs; bool bits_mode = false;
     vector<vector<uint32_t>> miss_lists;
     Dups dd;
+    // Decode once for the statistics, the copies and the sparse lists.
     const size_t sparse_cap = forced ? SIZE_MAX : size_t(std::max(0.0, room / 3));
     decode_all(src, M, o, st, ds, bs, bits_mode, miss_lists, want ? &dd : nullptr, env_size("FASTLD_COPY_WINDOW", window),
-               true, sparse_cap);   // statistics for all SNPs, the sparse ones stored
+               true, sparse_cap);
     malloc_trim(0);
     tm.parse = secs(t);
     info("Parsing dosages", "done! (" + std::to_string(tm.parse) + " s)");
     t = Clock::now();
+    // The region must fit the exact integer paths.
     uint64_t nmiss = 0, nact = 0, maxk = 1;
     for (size_t j = 0; j < M; j++) {
         if (st[j].na || st[j].mono || (dd.count && dd.rep[j] >= 0)) continue;
@@ -1166,11 +1118,8 @@ static std::unique_ptr<LDMatrix> compute_ld_blocked(const Source& src, size_t M,
         die("--memory applies to the exact integer paths; this region's missing rate needs the floating-point path");
     if (dd.count) info("Copies", std::to_string(dd.count) + " SNPs repeat an earlier SNP's dosages: computed once");
 
-    // the sparse lists: not with missing data (the dense x sparse products assume none, as in the normal path), not
-    // for a handful, and only while the dense block keeps room for at least 64 + B SNPs
+    // Keep the sparse lists only without missing data and while a dense block of at least 64 + B SNPs still fits.
     auto sp_bytes = [&]() { return double(ds.sp_idx.size() * 4 + ds.sp_val.size() * 2 + ds.sp_off.size() * 8 + ds.sp_snp.size() * 4); };
-    // per thread: ld_integer_core's products of the range's sparse SNPs (<= 528 lanes, int32 + int64) and
-    // sparse_columns' sparse x sparse sums (64 columns); its dense x sparse products grow with A (per_slot_sp)
     auto sp_work = [&]() { return double(nt) * double(ds.nsparse()) * (528.0 * 12.0 + 64.0 * 8.0); };
     const double per_slot_sp = per_slot + double(nt) * 64.0 * 12.0;
     auto drop_sparse = [&]() {
@@ -1180,16 +1129,15 @@ static std::unique_ptr<LDMatrix> compute_ld_blocked(const Source& src, size_t M,
     if (ds.nsparse() && (nmiss || ds.nsparse() < env_size("FASTLD_SPARSE_MIN", 64))) drop_sparse();
     if (ds.nsparse() && !forced && room - 2 * sp_bytes() - sp_work() < per_slot_sp * (64 + B)) drop_sparse();
     const double room_d = room - (ds.nsparse() ? 2 * sp_bytes() + sp_work() : 0.0);
-    // A a multiple of 16: each A x B call starts its j-subs at the panel of jstart = A, so an A past a panel boundary
-    // makes every call recompute up to 15 columns of the A x A block (6% of the work at A = 6,845)
+    // A is a multiple of 16, so that the later passes start on a panel boundary.
     const size_t slots = size_t(std::max(0.0, room_d / (ds.nsparse() ? per_slot_sp : per_slot)));
     size_t A = std::max<size_t>(64, (slots > B ? slots - B : 0) / 16 * 16);
-    if (forced) A = std::max<size_t>(1, env_size("FASTLD_MEM_A", A));   // test override (any A: tests the unaligned case)
+    if (forced) A = std::max<size_t>(1, env_size("FASTLD_MEM_A", A));
     ds.release();
-    ds.init(n, A + B);   // the dense store (the sparse lists stay)
+    ds.init(n, A + B);
     vector<uint8_t> is_sp(M, 0);
     for (uint32_t z : ds.sp_snp) is_sp[z] = 1;
-    vector<uint32_t> act;   // dense SNPs, Z order
+    vector<uint32_t> act;
     for (size_t j = 0; j < M; j++)
         if (!st[j].na && !st[j].mono && !(dd.count && dd.rep[j] >= 0) && !is_sp[j]) act.push_back((uint32_t)j);
     const size_t Ma = act.size(), Ms = ds.nsparse();
@@ -1201,9 +1149,10 @@ static std::unique_ptr<LDMatrix> compute_ld_blocked(const Source& src, size_t M,
     info("Correlation path", string("exact integer (") + kname + "), blocked, " + std::to_string(Ma) + " dense + " +
                              std::to_string(Ms) + " sparse SNPs");
     auto F = std::make_unique<FileTri>(M, o.tmp_dir);
-    // the writers read ahead up to 512 rows of every later column per pread (4 KB), in a quarter of the write phase's room
+    // The writers read ahead up to 512 rows per column.
     F->ahead = env_size("FASTLD_AHEAD", std::min<size_t>(512, size_t(keep_room / 2 / (8.0 * double(std::max<size_t>(M, 1))))));
-    // pass X: dense SNPs act[X*A ..], Z range [start[X], start[X+1]) (the first from 0, the last to M)
+    // Pass X stores the dense SNPs act[X*A ..] and writes the rows of the
+    // Z range from its first SNP to the next pass's first.
     const size_t nblk = std::max<size_t>(1, (Ma + A - 1) / A);
     vector<size_t> start(nblk + 1, 0);
     for (size_t X = 1; X < nblk; X++) start[X] = act[X * A];
@@ -1216,13 +1165,14 @@ static std::unique_ptr<LDMatrix> compute_ld_blocked(const Source& src, size_t M,
         bx.u1 = std::lower_bound(ds.sp_snp.begin(), ds.sp_snp.end(), (uint32_t)std::min<size_t>(bx.seg1, UINT32_MAX)) - ds.sp_snp.begin();
         if (bx.seg1 >= M) bx.u1 = Ms;
         ds.nslots = 0; ds.slot2snp.clear();
+        // The block against itself, the sparse columns, then the block against each later batch of B dense SNPs.
         decode_list(src, act, a0, a1, ds, st, nt);
-        ld_integer_core(ds, M, st, nt, miss_lists, nullptr, F.get(), 0, a1 - a0, &bx);    // A x A
-        if (Ms) sparse_columns(ds, a1 - a0, st, bx, maxk, *F, nt);                          // the sparse columns
+        ld_integer_core(ds, M, st, nt, miss_lists, nullptr, F.get(), 0, a1 - a0, &bx);
+        if (Ms) sparse_columns(ds, a1 - a0, st, bx, maxk, *F, nt);
         for (size_t b0 = a1; b0 < Ma; b0 += B) {
             const size_t b1 = std::min(Ma, b0 + B);
             ds.nslots = a1 - a0; ds.slot2snp.resize(a1 - a0);
-            decode_list(src, act, b0, b1, ds, st, nt);                                    // A x B
+            decode_list(src, act, b0, b1, ds, st, nt);
             ld_integer_core(ds, M, st, nt, miss_lists, nullptr, F.get(), a1 - a0, a1 - a0, &bx);
         }
     }
@@ -1233,8 +1183,10 @@ static std::unique_ptr<LDMatrix> compute_ld_blocked(const Source& src, size_t M,
                                    env_size("FASTLD_COPY_KEEP", window * M * sizeof(double)));
 }
 
+// Decodes the genotypes and computes the LD matrix on the path that the data allow.
 std::unique_ptr<LDMatrix> compute_ld(const Source& src, size_t M, const Opts& o, vector<SnpStats>& st, Timing& tm) {
     {
+        // Use blocked mode when the expected peak is above the --memory limit.
         const MemModel mm = mem_model(src.n_samples(), M, o.n_threads);
         const double need = peak_normal(mm, M);
         char msg[96]; snprintf(msg, sizeof msg, "%s (exact integer path; less for hard calls)", gb(need).c_str());
@@ -1249,7 +1201,7 @@ std::unique_ptr<LDMatrix> compute_ld(const Source& src, size_t M, const Opts& o,
         vector<vector<uint32_t>> miss_lists;
         const bool want = !o.force_double && env_size("FASTLD_COPIES", 1) != 0;
         decode_all(src, M, o, st, ds, bs, bits_mode, miss_lists, want ? &dd : nullptr, env_size("FASTLD_COPY_WINDOW", M));
-        malloc_trim(0);   // return the freed decode buffers (glibc keeps them in the heap otherwise)
+        malloc_trim(0);
         if (getenv("FASTLD_PROFILE")) fprintf(stderr, "profile: after decode rss %ld MB\n", rss_mb());
         tm.parse = secs(t);
         info("Parsing dosages", "done! (" + std::to_string(tm.parse) + " s)");
@@ -1258,21 +1210,22 @@ std::unique_ptr<LDMatrix> compute_ld(const Source& src, size_t M, const Opts& o,
         t = Clock::now();
         if (bits_mode) R = ld_bits(bs, M, st, o.n_threads);
         else {
+            // The integer path needs probabilities of at most 10 bits and a low missing rate.
             bool int_ok = !o.force_double && !ds.float_mode;
             uint64_t nmiss = 0, nact = ds.nslots + ds.nsparse();
             auto chk = [&](const SnpStats& a) {
                 nmiss += a.n_miss;
                 uint64_t mk = 2 * uint64_t(a.den);
-                if ((size_t(INT32_MAX) / (mk * mk)) < 64) int_ok = false;      // > 10-bit probabilities
+                if ((size_t(INT32_MAX) / (mk * mk)) < 64) int_ok = false;
             };
             for (size_t s = 0; s < ds.nslots; s++) chk(st[ds.slot2snp[s]]);
             for (size_t u = 0; u < ds.nsparse(); u++) chk(st[ds.sp_snp[u]]);
-            // missing data: exact integer path while the missing lists are short (crossover measured)
             const double miss_rate = nact ? double(nmiss) / (double(nact) * double(src.n_samples())) : 0.0;
             const double miss_max = getenv("FASTLD_MISSMAX") ? atof(getenv("FASTLD_MISSMAX")) : 0.025;
             if (nmiss && miss_rate > miss_max) int_ok = false;
-            if (int_ok && nmiss && ds.nsparse()) fold_sparse(ds, st);           // missing data: dense panels only
+            if (int_ok && nmiss && ds.nsparse()) fold_sparse(ds, st);
             if (dd.count && (!int_ok || nmiss)) die("internal: copies on a path that cannot use them");
+            tm.exact = int_ok;
             R = int_ok ? ld_integer(ds, M, st, o.n_threads, miss_lists) : ld_double(ds, M, st, miss_lists, o);
         }
         if (dd.count && bits_mode) die("internal: copies on the hard-call path");
@@ -1281,10 +1234,65 @@ std::unique_ptr<LDMatrix> compute_ld(const Source& src, size_t M, const Opts& o,
     info("Computing correlations", "done! (" + std::to_string(tm.ld) + " s)");
     if (!dd.count) return R;
     return std::make_unique<DupLD>(std::move(R), std::move(dd.rep), std::move(dd.sg), st, src.n_samples(), o.n_threads,
-                                   env_size("FASTLD_COPY_KEEP", 0));   // in memory: a representative's row is read again
+                                   env_size("FASTLD_COPY_KEEP", 0));
 }
 
-// --stats: genotype summary without LD
+// Recomputes up to 32 random correlations from plainly decoded genotypes
+// and stops the run unless the matrix holds the same values.
+void spot_check(const Source& src, const LDMatrix& R, const vector<Snp>& snps, const vector<SnpStats>& st, bool exact) {
+    const size_t K = env_size("FASTLD_SPOT", 32), n = src.n_samples();
+    vector<uint32_t> ok;
+    for (size_t j = 0; j < st.size(); j++) if (!st[j].na && !st[j].mono) ok.push_back((uint32_t)j);
+    if (!K || ok.size() < 2) return;
+    const auto t0 = Clock::now();
+    auto ctx = src.make_ctx();
+    Var a, b;
+    uint64_t s = 0x9e3779b97f4a7c15ull ^ (uint64_t(st.size()) << 20) ^ uint64_t(n);
+    auto rnd = [&]() { s = s * 6364136223846793005ull + 1442695040888963407ull; return size_t(s >> 33); };
+    const __int128 nn = (__int128)n;
+    size_t done = 0;
+    for (size_t t = 0; t < K; t++) {
+        size_t x = ok[rnd() % ok.size()], y = ok[rnd() % ok.size()];
+        if (x == y) continue;
+        if (x > y) std::swap(x, y);
+        src.decode_plain(x, a, ctx.get()); src.decode_plain(y, b, ctx.get());
+        __int128 sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0, axy = 0, ayx = 0;
+        size_t ma = 0, mb = 0, both = 0;
+        for (size_t i = 0; i < n; i++) {
+            const bool mu = a.miss[i], mv = b.miss[i];
+            const int64_t u = mu ? 0 : a.k[i], v = mv ? 0 : b.k[i];
+            sa += u; sb += v; saa += u * u; sbb += v * v; sab += u * v;
+            ma += mu; mb += mv; both += !mu && !mv;
+            if (!mv) axy += u;
+            if (!mu) ayx += v;
+        }
+        // The plain sums must equal the decoder's.
+        const bool xbad = sa != st[x].sx || saa != st[x].sxx || ma != st[x].n_miss;
+        if (xbad || sb != st[y].sx || sbb != st[y].sxx || mb != st[y].n_miss)
+            die("spot check: the dosage sums of SNP '" + snps[xbad ? x : y].rsid +
+                "' differ when it is decoded again; nothing was written. Please report this (FASTLD_KERNEL=scalar may work around it)");
+        // With missing values the engine multiplies the denominator in slot order, so both orders are accepted.
+        double want, want2;
+        if (!ma && !mb) want = want2 = double(nn * sab - sa * sb) / sqrt(double(nn * saa - sa * sa) * double(nn * sbb - sb * sb));
+        else {
+            want = r_missing(sab, axy, ayx, (__int128)both, st[x], st[y], n);
+            want2 = r_missing(sab, ayx, axy, (__int128)both, st[y], st[x], n);
+        }
+        const double got = R.value(x, y);
+        if (exact ? memcmp(&want, &got, sizeof want) != 0 && memcmp(&want2, &got, sizeof want) != 0 : !(fabs(want - got) <= 1e-9)) {
+            char msg[256];
+            snprintf(msg, sizeof msg, "%.17g in the matrix, %.17g recomputed from the genotypes", got, want);
+            die("spot check: r('" + snps[x].rsid + "', '" + snps[y].rsid + "') is " + msg +
+                "; nothing was written. Please report this (FASTLD_KERNEL=scalar or FASTLD_COPIES=0 may work around it)");
+        }
+        done++;
+    }
+    char msg[128];
+    snprintf(msg, sizeof msg, "%zu correlations recomputed from the genotypes, %s (%.3f s)", done, exact ? "identical" : "within 1e-9", secs(t0));
+    info("Spot check", msg);
+}
+
+// --stats: prints bit depth, missing rate, hard-call share and the share of zero dosages by MAF.
 void print_stats(const Source& src, size_t M, int nt) {
     const size_t n = src.n_samples();
     vector<uint8_t> bits(M), hard(M);
@@ -1300,7 +1308,7 @@ void print_stats(const Source& src, size_t M, int nt) {
             bits[j] = v.bits; hard[j] = v.hard; nmiss[j] = v.n_miss;
             const uint64_t no = n - v.n_miss; nobs[j] = no;
             const double twice = 2.0 * v.den;
-            const bool flip = no && double(v.sx) > double(v.den) * double(no);   // mean above den: allele1 is minor
+            const bool flip = no && double(v.sx) > double(v.den) * double(no);
             const int32_t zero = flip ? int32_t(2 * v.den) : 0;
             uint64_t z = 0;
             for (size_t i = 0; i < n; i++) z += (!v.miss[i]) & (v.k[i] == zero);
