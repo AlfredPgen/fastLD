@@ -208,10 +208,17 @@ Each SNP is decoded to exact integer dosage numerators. Sums and cross products 
 integers and the correlation is evaluated once at the end in double precision.
 
 * **Dosages (8-bit BGEN and similar):** 16-bit integers in 16-SNP panels, an AVX-512 VNNI
-  outer-product kernel with AVX2 and scalar fallbacks, and cache blocking.
+  outer-product kernel with AVX-512BW (for AVX-512 CPUs without VNNI), AVX2 and scalar fallbacks,
+  and cache blocking.
 * **Low-frequency variants:** SNPs whose minor-allele dosage is zero for at least 90% of samples
   are stored as sparse lists, so their pairs cost the number of carriers and not the number of
   samples.
+* **Repeated dosages:** a SNP whose dosages equal an earlier SNP's, or that SNP's with the alleles
+  swapped, is computed once. Its correlations are the earlier SNP's, with the sign changed for a
+  swap, which are exactly the values the full computation gives. The log reports how many such
+  SNPs there were. Regions with missing values or the floating-point path compute every SNP.
+* **`--memory`:** the low-frequency SNPs stay in memory as sparse lists, and the other SNPs are
+  processed in blocks that fit the limit, with the matrix in a temporary file.
 * **Hard calls** (bed, hard-call pgen, BGEN with 0/1 probabilities at any bit depth): two bit
   planes per SNP and popcount kernels (AVX-512 VPOPCNTDQ, AVX2, scalar). Missing genotypes are
   handled exactly with observed-sample masks.
@@ -256,8 +263,9 @@ trait-associated genomic regions by using summary statistics from genome-wide as
 
 ## Tuning
 
-Normally not needed. `FASTLD_KERNEL=avx2|scalar` forces a slower kernel, `FASTLD_GZIP_LEVEL=1..12`
-sets the gzip level (default 6), `FASTLD_PROFILE=1` prints phase timings and memory use to stderr.
+Normally not needed. `FASTLD_KERNEL=avx512bw|avx2|scalar` forces a kernel, `FASTLD_GZIP_LEVEL=1..12`
+sets the gzip level (default 6), `FASTLD_COPIES=0` computes repeated dosages again, `FASTLD_PROFILE=1`
+prints phase timings and memory use to stderr.
 
 ## Licence
 

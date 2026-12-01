@@ -37,23 +37,179 @@ static void pio(bool wr, int fd, void* p, size_t n, off_t off) {
 }
 void FileTri::put(size_t y, size_t x0, const double* v, size_t cnt) { pio(true, fd, (void*)v, cnt * sizeof(double), off_t(off(y) + x0) * 8); }
 void FileTri::get(size_t y, size_t x0, double* v, size_t cnt) const { pio(false, fd, v, cnt * sizeof(double), off_t(off(y) + x0) * 8); }
+// rows a..b-1 of every later column (b - a values or fewer each, one pread per column)
+void FileTri::fill(size_t a, size_t b) const {
+    ra_a = a; ra_b = b;
+    ra_off.resize(M - a);
+    size_t tot = 0;
+    for (size_t y = a + 1; y < M; y++) { ra_off[y - a - 1] = tot; tot += std::min(b, y) - a; }
+    ra.resize(tot);
+    for (size_t y = a + 1; y < M; y++) get(y, a, &ra[ra_off[y - a - 1]], std::min(b, y) - a);
+}
 void FileTri::rows(size_t a, size_t b, double* out) const {
     for (size_t i = a; i < b; i++) if (i) get(i, 0, out + (i - a) * M, i);
-    vector<double> seg(b - a);
+    if (a < ra_a || b > ra_b || ra_off.empty()) fill(a, std::min(M, std::max(b, a + ahead)));
     for (size_t j = a + 1; j < M; j++) {
-        const size_t ie = std::min(b, j);
-        get(j, a, seg.data(), ie - a);
-        for (size_t i = a; i < ie; i++) out[(i - a) * M + j] = seg[i - a];
+        const size_t ie = std::min(b, j), base = ra_off[j - ra_a - 1] - ra_a;
+        for (size_t i = a; i < ie; i++) out[(i - a) * M + j] = ra[base + i];
     }
 }
-void FileTri::tail(size_t x, double* out) const { tails(x, x + 1, out); }
 void FileTri::tails(size_t a, size_t b, double* out) const {
-    vector<double> seg(b - a);
+    if (a < ra_a || b > ra_b || ra_off.empty()) fill(a, std::min(M, std::max(b, a + ahead)));
     for (size_t y = a + 1; y < M; y++) {
-        const size_t xe = std::min(b, y);
-        get(y, a, seg.data(), xe - a);
-        for (size_t x = a; x < xe; x++) out[(x - a) * M + (y - x - 1)] = seg[x - a];
+        const size_t xe = std::min(b, y), base = ra_off[y - ra_a - 1] - ra_a;
+        for (size_t x = a; x < xe; x++) out[(x - a) * M + (y - x - 1)] = ra[base + x];
     }
+}
+void FileTri::row(size_t i, double* out) const {
+    if (i) get(i, 0, out, i);
+    for (size_t j = i + 1; j < M; j++) get(j, i, out + j, 1);
+}
+void FileTri::tail(size_t x, double* out) const { for (size_t y = x + 1; y < M; y++) get(y, x, out + (y - x - 1), 1); }
+
+// ------------------------------------------------------------------ copies (see DupLD in output.hpp)
+static inline double sgm(int s, double r) { return s > 0 ? r : 0.0 - r; }   // 0 - r: a zero stays +0, as the engine gives it
+
+DupLD::DupLD(std::unique_ptr<LDMatrix> in_, vector<int32_t> rep_, vector<int8_t> sg_, const vector<SnpStats>& st_, size_t n_,
+             int nt_, size_t keep_bytes)
+    : in(std::move(in_)), rep(std::move(rep_)), sg(std::move(sg_)), st(st_), M(in->size()), n(n_), nt(nt_), cap(keep_bytes) {
+    if (rep.size() != M || sg.size() != M) die("internal: copy map size");
+    grp.assign(M, -1);
+    for (size_t d = 0; d < M; d++) {
+        if (rep[d] < 0) continue;
+        const size_t p = size_t(rep[d]);
+        if (p >= d || rep[p] >= 0 || sg[p] != 1) die("internal: copy map");
+        dups.push_back((uint32_t)d);
+        if (grp[p] < 0) { grp[p] = (int32_t)gmem.size(); gmem.emplace_back(); }
+        gmem[grp[p]].push_back((uint32_t)d);
+    }
+}
+
+// r(u, v) for two SNPs of one group (k = c + s k_p: c = 0, s = 1 for p and its copies, c = 2den, s = -1 for swapped ones),
+// from the exact sums by the engine's formula
+double DupLD::same(size_t u, size_t v) const {
+    const SnpStats &P = st[rep_of(u)], &a = st[u], &b = st[v];
+    const __int128 nn = (__int128)n, two = 2 * (__int128)P.den;
+    const int su = sg[u], sv = sg[v];
+    const __int128 cu = su > 0 ? 0 : two, cv = sv > 0 ? 0 : two;
+    const __int128 C = nn * cu * cv + (cu * sv + cv * su) * (__int128)P.sx + (__int128)(su * sv) * P.sxx;
+    const __int128 num = nn * C - (__int128)a.sx * b.sx;
+    return double(num) / sqrt(double(nn * a.sxx - (__int128)a.sx * a.sx) * double(nn * b.sxx - (__int128)b.sx * b.sx));
+}
+
+// row of a SNP that is not a copy (correct except at the copies' columns): fill those
+void DupLD::fix_row(size_t i, double* row) const {
+    for (uint32_t d : dups) { const size_t q = size_t(rep[d]); row[d] = q == i ? same(i, d) : sgm(sg[d], row[q]); }
+}
+// row of copy i from its representative's filled row rp
+void DupLD::copy_row(size_t i, const double* rp, double* out) const {
+    const size_t p = size_t(rep[i]); const int s = sg[i];
+    for (size_t j = 0; j < M; j++) out[j] = sgm(s, rp[j]);
+    out[p] = same(i, p);
+    for (uint32_t d : gmem[grp[p]]) if (d != i) out[d] = same(i, d);
+}
+
+void DupLD::start(int mode, size_t a) const {
+    if (a == 0 || a != next_a || mode != kept_mode) { kept.clear(); kept_bytes = 0; }
+    kept_mode = mode;
+}
+// after block a..b-1: drop kept rows whose copies are done, keep the representatives with copies at b or later
+void DupLD::keep(size_t a, size_t b, const double* blk) const {
+    for (auto it = kept.begin(); it != kept.end();) {
+        if (last_copy(it->first) < b) { kept_bytes -= it->second.v.size() * sizeof(double); it = kept.erase(it); }
+        else ++it;
+    }
+    for (size_t p = a; p < b; p++) {
+        if (grp[p] < 0 || last_copy(p) < b) continue;
+        const size_t first = kept_mode == 1 ? 0 : b, cnt = M - first;
+        if (kept_bytes + cnt * sizeof(double) > cap) continue;   // read again when needed
+        const double* s = kept_mode == 1 ? blk + (p - a) * M : blk + (p - a) * M + (b - p - 1);
+        kept[p] = Kept{first, vector<double>(s, s + cnt)};
+        kept_bytes += cnt * sizeof(double);
+    }
+    next_a = b;
+}
+
+void DupLD::rows(size_t a, size_t b, double* out) const {
+    start(1, a);
+    in->rows(a, b, out);
+#pragma omp parallel for num_threads(nt) schedule(dynamic, 8)
+    for (size_t i = a; i < b; i++) if (rep[i] < 0) fix_row(i, out + (i - a) * M);
+#pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
+    for (size_t i = a; i < b; i++) {
+        if (rep[i] < 0) continue;
+        const size_t p = size_t(rep[i]);
+        vector<double> tmp;
+        const double* rp;
+        const auto it = p < a ? kept.find(p) : kept.end();
+        if (p >= a) rp = out + (p - a) * M;
+        else if (it != kept.end()) rp = it->second.v.data();
+        else { tmp.resize(M); in->row(p, tmp.data()); fix_row(p, tmp.data()); rp = tmp.data(); }
+        copy_row(i, rp, out + (i - a) * M);
+    }
+    keep(a, b, out);
+}
+void DupLD::row(size_t i, double* out) const {
+    if (rep[i] < 0) { in->row(i, out); fix_row(i, out); return; }
+    vector<double> tmp(M);
+    in->row(size_t(rep[i]), tmp.data()); fix_row(size_t(rep[i]), tmp.data());
+    copy_row(i, tmp.data(), out);
+}
+
+// r(q, x), q < x, neither a copy: from this block's tails (blk, rows a..), a kept tail, or the inner matrix
+double DupLD::lower(size_t q, size_t x, size_t a, const double* blk, bool use_kept) const {
+    if (blk && q >= a) return blk[(q - a) * M + (x - q - 1)];
+    if (use_kept && kept_mode == 2) {
+        const auto it = kept.find(q);
+        if (it != kept.end() && x >= it->second.first) return it->second.v[x - it->second.first];
+    }
+    return in->value(q, x);
+}
+// tail of a SNP that is not a copy: fill the copies' entries
+void DupLD::fix_tail(size_t x, double* tl, size_t a, const double* blk, bool use_kept) const {
+    for (auto it = std::upper_bound(dups.begin(), dups.end(), (uint32_t)x); it != dups.end(); ++it) {
+        const size_t d = *it, q = size_t(rep[d]);
+        tl[d - x - 1] = q == x ? same(x, d) : sgm(sg[d], q > x ? tl[q - x - 1] : lower(q, x, a, blk, use_kept));
+    }
+}
+// tail of copy x from its representative's filled tail: tp[y - first] = r(p, y) for y >= first (first <= x + 1)
+void DupLD::copy_tail(size_t x, const double* tp, size_t first, double* tl) const {
+    const size_t p = size_t(rep[x]); const int s = sg[x];
+    for (size_t y = x + 1; y < M; y++) tl[y - x - 1] = sgm(s, tp[y - first]);
+    for (uint32_t d : gmem[grp[p]]) if (d > x) tl[d - x - 1] = same(x, d);
+}
+
+void DupLD::tails(size_t a, size_t b, double* out) const {
+    start(2, a);
+    in->tails(a, b, out);
+#pragma omp parallel for num_threads(nt) schedule(dynamic, 8)
+    for (size_t x = a; x < b; x++) if (rep[x] < 0) fix_tail(x, out + (x - a) * M, a, out, true);
+#pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
+    for (size_t x = a; x < b; x++) {
+        if (rep[x] < 0) continue;
+        const size_t p = size_t(rep[x]);
+        vector<double> tmp;
+        const double* tp; size_t first;
+        const auto it = p < a ? kept.find(p) : kept.end();
+        if (p >= a) { tp = out + (p - a) * M; first = p + 1; }
+        else if (it != kept.end()) { tp = it->second.v.data(); first = it->second.first; }
+        else { tmp.resize(M); in->tail(p, tmp.data()); fix_tail(p, tmp.data(), a, nullptr, true); tp = tmp.data(); first = p + 1; }
+        copy_tail(x, tp, first, out + (x - a) * M);
+    }
+    keep(a, b, out);
+}
+void DupLD::tail(size_t x, double* out) const {
+    if (rep[x] < 0) { in->tail(x, out); fix_tail(x, out, x, nullptr, false); return; }
+    const size_t p = size_t(rep[x]);
+    vector<double> tmp(M);
+    in->tail(p, tmp.data()); fix_tail(p, tmp.data(), p, nullptr, false);
+    copy_tail(x, tmp.data(), p + 1, out);
+}
+
+double DupLD::value(size_t x, size_t y) const {
+    const size_t px = rep_of(x), py = rep_of(y);
+    if (px == py) return same(x, y);
+    return sgm(sg[x] * sg[y], in->value(std::min(px, py), std::max(px, py)));
 }
 
 int bcor_bytes(const string& c, uint8_t& code) {

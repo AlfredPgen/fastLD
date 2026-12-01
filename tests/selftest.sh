@@ -51,7 +51,8 @@ exact_case ex_hardgcd 2000 300 17 -- PROFILE=hardgcd FLIP=0.3
 exact_case ex_phased 1500 200 21 -- PHASED=1 PROFILE=imputed FLIP=0.3 MISSALL=0.01
 exact_case ex_phased16 1500 120 22 -- PHASED=1 BITS=16
 echo "-- non-default kernels"
-for k in avx2 scalar; do
+ks="avx2 scalar"; grep -q avx512bw /proc/cpuinfo && ks="avx512bw $ks"
+for k in $ks; do
   for n in ex_hardm ex_impflip ex_dmiss ex_hard16; do
     FASTLD_KERNEL=$k "$NEW" --in-files $n.master --write-text --n-threads 2 >/dev/null 2>$W/err.txt || { bad "$n kernel=$k"; continue; }
     if out=$($EX $W/$n $W/$n.ld); then ok "$n kernel=$k: ${out#*: }"; else echo "$out"; bad "$n kernel=$k"; fi

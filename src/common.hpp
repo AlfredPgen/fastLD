@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#define FASTLD_VERSION "1.2.0"
+#define FASTLD_VERSION "1.3.0"
 
 using std::string;
 using std::vector;
@@ -89,6 +89,8 @@ public:
     virtual size_t n_file_samples() const = 0;
     virtual std::unique_ptr<ThreadCtx, void (*)(ThreadCtx*)> make_ctx() const = 0;
     virtual void decode(size_t j, Var& v, ThreadCtx* ctx) const = 0;  // thread-safe
+    // the numerators v.k (and v.den, v.bits) only: re-decodes of SNPs whose statistics are known; other fields may be stale
+    virtual void decode_k(size_t j, Var& v, ThreadCtx* ctx) const { decode(j, v, ctx); }
     virtual string describe() const = 0;
 };
 

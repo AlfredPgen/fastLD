@@ -19,6 +19,8 @@ environment:
   FLIP=frac         this fraction of SNPs has allele2 as the MAJOR allele (genotypes and probabilities mirrored)
   DUPPREV=j,...     SNP j is an exact copy of SNP j-1 (r = 1)
   NEGPREV=j,...     SNP j mirrors SNP j-1 (P(AA) <-> P(BB), r = -1)
+  COPY=j:i,...      SNP j is an exact copy of the earlier SNP i
+  NEGCOPY=j:i,...   SNP j mirrors the earlier SNP i
   NPY=1             force writing PREFIX.k.npy / PREFIX.miss.npy (default: only when M <= 300)
   PHASED=1          phased layout: per sample the two haplotypes' allele1 probabilities (onehot of the haplotype's
                     allele, with the profile's noise: dense Beta(1,9) toward U(0,1), imputed Beta(1,19) toward 1-maf)
@@ -43,10 +45,15 @@ MISSFIX = {int(a): int(b) for a, b in (x.split(":") for x in os.environ.get("MIS
 MONO = {int(x) for x in os.environ.get("MONO", "").split(",") if x}
 DUPPREV = {int(x) for x in os.environ.get("DUPPREV", "").split(",") if x}
 NEGPREV = {int(x) for x in os.environ.get("NEGPREV", "").split(",") if x}
+COPY = {int(a): int(b) for a, b in (x.split(":") for x in os.environ.get("COPY", "").split(",") if x)}
+NEGCOPY = {int(a): int(b) for a, b in (x.split(":") for x in os.environ.get("NEGCOPY", "").split(",") if x)}
+assert all(i < j for j, i in list(COPY.items()) + list(NEGCOPY.items())), "COPY/NEGCOPY: the source must come first"
+SRC = set(COPY.values()) | set(NEGCOPY.values()); saved = {}
 SAVE_NPY = M <= 300 or os.environ.get("NPY") == "1"
 PHASED = os.environ.get("PHASED") == "1"
 assert PROFILE in ("dense", "imputed", "hardcall", "hardgcd"), PROFILE
-assert not (PHASED and (PROFILE == "hardgcd" or MONO or DUPPREV or NEGPREV)), "PHASED with hardgcd/MONO/DUPPREV/NEGPREV"
+assert not (PHASED and (PROFILE == "hardgcd" or MONO or DUPPREV or NEGPREV or COPY or NEGCOPY)), \
+    "PHASED with hardgcd/MONO/DUPPREV/NEGPREV/COPY/NEGCOPY"
 
 rho = 0.95
 if PROFILE == "imputed":
@@ -132,8 +139,13 @@ with open(pre + ".bgen", "wb") as f:
         if j in MONO: qq[:] = (DEN, 0)
         if j in DUPPREV: qq = prev_q.copy(); mm = prev_m.copy()
         if j in NEGPREV: qq = np.stack([DEN - prev_q[:, 0] - prev_q[:, 1], prev_q[:, 1]], -1).astype(qq.dtype); mm = prev_m.copy()
+        if j in COPY: qq, mm = saved[COPY[j]][0].copy(), saved[COPY[j]][1].copy()
+        if j in NEGCOPY:
+            sq, sm = saved[NEGCOPY[j]]
+            qq = np.stack([DEN - sq[:, 0] - sq[:, 1], sq[:, 1]], -1).astype(qq.dtype); mm = sm.copy()
         ploid[mm] |= 0x80; qq[mm] = 0
         prev_q, prev_m = qq.copy(), mm.copy()
+        if j in SRC: saved[j] = (qq.copy(), mm.copy())
         if SAVE_NPY:
             a = qq[:, 0].astype(np.int64); b = qq[:, 1].astype(np.int64)
             if PHASED:

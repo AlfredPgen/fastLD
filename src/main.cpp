@@ -21,30 +21,36 @@
 extern "C" void openblas_set_num_threads(int);
 
 static void usage() {
-    puts("fastLD " FASTLD_VERSION ": exact LD matrices from BGEN / PLINK bed / PLINK pgen genotypes\n\n"
-         "--in-files      master file (';'-separated), one dataset per line. Genotype columns:\n"
-         "                  BGEN:    z;bgen;bgi;[sample;incl;]ld|bcor;n_samples\n"
-         "                  PLINK 1: z;bed;bim;fam;[incl;]ld|bcor;n_samples\n"
-         "                  PLINK 2: z;pgen;pvar;psam;[incl;]ld|bcor;n_samples\n"
-         "--write-text    write SNP correlations to text file (column 'ld'; gzipped if the name ends in .gz)\n"
-         "--write-bcor    write SNP correlations to BCOR v1.1 file (column 'bcor')\n"
-         "--write-freq    also write the LD sample's allele frequencies and imputation quality:\n"
-         "                rsid allele1 allele2 allele2_freq allele2_var info (info: IMPUTE's info score from the genotype\n"
-         "                probabilities; 1 for hard calls; NA for PLINK 2 dosages)\n"
-         "                (column 'freq' of the master file, or the LD/BCOR file's name + '.freq')\n"
-         "--n-threads     number of threads (default 1)\n"
-         "--compression   BCOR value size: ultra-low|low|medium|high (default medium)\n"
-         "--sample-miss   missing-rate threshold in [0,1] (default 0.1)\n"
-         "--dataset       datasets (1-based line numbers of master file) e.g. 1,2 or 1|2\n"
-         "--memory        memory limit in GB for the exact integer paths (default: unlimited)\n"
-         "--precision     significant digits in --write-text, 1..15 (default 6)\n"
-         "--format        bgen|bed|pgen: optional check of the master-file columns\n"
-         "--stats         print genotype summary statistics per dataset; computes no LD\n"
-         "--version       print version and compiled-in kernels\n"
-         "--read-only-bgen  accepted (always the case)\n"
-         "--write-bdose, --read-bdose, --bdose-version  accepted and ignored (no bdose support)\n"
-         "--chunk-samples samples per dsyrk chunk (tuning; default auto)\n"
-         "--force-double  always use the floating-point (BLAS dsyrk) path");
+    // one row per line: the flag (empty: a continuation) and its text, printed in a fixed-width flag column
+    static const char* const rows[][2] = {
+        {"--in-files", "master file (';'-separated), one dataset per line. Genotype columns:"},
+        {"", "  BGEN:    z;bgen;bgi;[sample;incl;]ld|bcor;n_samples"},
+        {"", "  PLINK 1: z;bed;bim;fam;[incl;]ld|bcor;n_samples"},
+        {"", "  PLINK 2: z;pgen;pvar;psam;[incl;]ld|bcor;n_samples"},
+        {"--write-text", "write SNP correlations to text file (column 'ld'; gzipped if the name ends in .gz)"},
+        {"--write-bcor", "write SNP correlations to BCOR v1.1 file (column 'bcor')"},
+        {"--write-freq", "also write the LD sample's allele frequencies and imputation quality:"},
+        {"", "rsid allele1 allele2 allele2_freq allele2_var info (info: IMPUTE's info score from"},
+        {"", "the genotype probabilities; 1 for hard calls; NA for PLINK 2 dosages)"},
+        {"", "(column 'freq' of the master file, or the LD/BCOR file's name + '.freq')"},
+        {"--n-threads", "number of threads (default 1)"},
+        {"--compression", "BCOR value size: ultra-low|low|medium|high (default medium)"},
+        {"--sample-miss", "missing-rate threshold in [0,1] (default 0.1)"},
+        {"--dataset", "datasets (1-based line numbers of master file) e.g. 1,2 or 1|2"},
+        {"--memory", "memory limit in GB for the exact integer paths (default: unlimited)"},
+        {"--precision", "significant digits in --write-text, 1..15 (default 6)"},
+        {"--format", "bgen|bed|pgen: optional check of the master-file columns"},
+        {"--stats", "print genotype summary statistics per dataset; computes no LD"},
+        {"--version", "print version and compiled-in kernels"},
+        {"--read-only-bgen", "accepted (always the case)"},
+        {"--write-bdose", "accepted and ignored (no bdose support)"},
+        {"--read-bdose", "accepted and ignored (no bdose support)"},
+        {"--bdose-version", "accepted and ignored (no bdose support)"},
+        {"--chunk-samples", "samples per dsyrk chunk (tuning; default auto)"},
+        {"--force-double", "always use the floating-point (BLAS dsyrk) path"},
+    };
+    printf("fastLD %s: exact LD matrices from BGEN / PLINK bed / PLINK pgen genotypes\n\n", FASTLD_VERSION);
+    for (const auto& r : rows) printf("%-18s%s\n", r[0], r[1]);   // the longest flag (16 characters) keeps 2 spaces
 }
 
 static Opts parse_args(int argc, char** argv) {

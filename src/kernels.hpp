@@ -19,6 +19,8 @@
 #include <string>
 #include <immintrin.h>
 
+#include "cpu.hpp"
+
 namespace ldk {
 
 constexpr int PANEL = 16;
@@ -78,6 +80,62 @@ static void dense_vnni(int IP, const int16_t* A, size_t pstride, const int16_t* 
     else vnni_body<1>(A, pstride, B, nq, L, ldL);
 }
 
+// ---------------------------------------------------------------- AVX-512BW without VNNI: IP x 8
+// The VNNI kernel's layout with vpmaddwd + vpaddd for each vpdpwssd (word instructions take no embedded broadcast,
+// so each j is broadcast once per sample pair). For AVX-512 CPUs without VNNI (Skylake-SP/X).
+__attribute__((target("avx512f,avx512bw"), always_inline)) inline
+void bw_acc(__m512i c, int64_t* d) {
+    __m512i lo = _mm512_cvtepi32_epi64(_mm512_castsi512_si256(c));
+    __m512i hi = _mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(c, 1));
+    _mm512_storeu_si512((void*)d, _mm512_add_epi64(_mm512_loadu_si512((const void*)d), lo));
+    _mm512_storeu_si512((void*)(d + 8), _mm512_add_epi64(_mm512_loadu_si512((const void*)(d + 8)), hi));
+}
+
+template <int IP>
+__attribute__((target("avx512f,avx512bw"), always_inline)) inline
+void bw_body(const int16_t* A, size_t pstride, const int16_t* B, size_t nq, int64_t* L, size_t ldL) {
+    __m512i c00, c01, c02, c03, c04, c05, c06, c07;
+    __m512i c10, c11, c12, c13, c14, c15, c16, c17;
+    __m512i c20, c21, c22, c23, c24, c25, c26, c27;
+    c00 = c01 = c02 = c03 = c04 = c05 = c06 = c07 = _mm512_setzero_si512();
+    c10 = c11 = c12 = c13 = c14 = c15 = c16 = c17 = _mm512_setzero_si512();
+    c20 = c21 = c22 = c23 = c24 = c25 = c26 = c27 = _mm512_setzero_si512();
+    const int16_t* A0 = A;
+    const int16_t* A1 = A + pstride;
+    const int16_t* A2 = A + 2 * pstride;
+    for (size_t q = 0; q < nq; q++) {
+        const size_t o = q * 32;
+        const int32_t* b = reinterpret_cast<const int32_t*>(B + o);
+        __m512i a0 = _mm512_load_si512((const void*)(A0 + o)), a1, a2;
+        if (IP > 1) a1 = _mm512_load_si512((const void*)(A1 + o));
+        if (IP > 2) a2 = _mm512_load_si512((const void*)(A2 + o));
+// in-place accumulate (inline asm, as in the VNNI kernel: GCC otherwise copies the accumulators around)
+#define LDK_MA(acc, a, bb) { const __m512i t = _mm512_madd_epi16(a, bb); asm("vpaddd %1, %0, %0" : "+v"(acc) : "v"(t)); }
+#define LDK_STEP(jj)                                                              \
+        {                                                                         \
+            const __m512i bb = _mm512_set1_epi32(b[jj]);                          \
+            LDK_MA(c0##jj, a0, bb);                                               \
+            if (IP > 1) LDK_MA(c1##jj, a1, bb);                                   \
+            if (IP > 2) LDK_MA(c2##jj, a2, bb);                                   \
+        }
+        LDK_STEP(0) LDK_STEP(1) LDK_STEP(2) LDK_STEP(3) LDK_STEP(4) LDK_STEP(5) LDK_STEP(6) LDK_STEP(7)
+#undef LDK_STEP
+#undef LDK_MA
+    }
+#define acc(c, jj, ip) bw_acc(c, L + (jj) * ldL + (ip) * 16)
+    acc(c00, 0, 0); acc(c01, 1, 0); acc(c02, 2, 0); acc(c03, 3, 0); acc(c04, 4, 0); acc(c05, 5, 0); acc(c06, 6, 0); acc(c07, 7, 0);
+    if (IP > 1) { acc(c10, 0, 1); acc(c11, 1, 1); acc(c12, 2, 1); acc(c13, 3, 1); acc(c14, 4, 1); acc(c15, 5, 1); acc(c16, 6, 1); acc(c17, 7, 1); }
+    if (IP > 2) { acc(c20, 0, 2); acc(c21, 1, 2); acc(c22, 2, 2); acc(c23, 3, 2); acc(c24, 4, 2); acc(c25, 5, 2); acc(c26, 6, 2); acc(c27, 7, 2); }
+#undef acc
+}
+
+__attribute__((target("avx512f,avx512bw")))
+static void dense_bw(int IP, const int16_t* A, size_t pstride, const int16_t* B, size_t nq, int64_t* L, size_t ldL) {
+    if (IP == 3) bw_body<3>(A, pstride, B, nq, L, ldL);
+    else if (IP == 2) bw_body<2>(A, pstride, B, nq, L, ldL);
+    else bw_body<1>(A, pstride, B, nq, L, ldL);
+}
+
 // ---------------------------------------------------------------- AVX2: 1 panel x 4, called for IP panels x 8
 __attribute__((target("avx2"), always_inline)) inline
 void avx2_acc(__m256i c, int64_t* d) {
@@ -91,11 +149,6 @@ __attribute__((target("avx2"), always_inline)) inline
 void avx2_body(const int16_t* A, const int16_t* B, size_t nq, int64_t* L, size_t ldL) {
     __m256i c00, c01, c02, c03, c10, c11, c12, c13;   // c<half><jj>
     c00 = c01 = c02 = c03 = c10 = c11 = c12 = c13 = _mm256_setzero_si256();
-    for (size_t q = 0; q < nq; q++) {
-        const size_t o = q * 32;
-        const int32_t* b = reinterpret_cast<const int32_t*>(B + o);
-        __m256i a0 = _mm256_load_si256((const __m256i*)(A + o));
-        __m256i a1 = _mm256_load_si256((const __m256i*)(A + o + 16));
 #define LDK_ADD2(acc, t) asm("vpaddd %1, %0, %0" : "+x"(acc) : "x"(t))
 #define LDK_STEP2(jj)                                                             \
         {                                                                         \
@@ -103,10 +156,21 @@ void avx2_body(const int16_t* A, const int16_t* B, size_t nq, int64_t* L, size_t
             __m256i t0 = _mm256_madd_epi16(a0, bb), t1 = _mm256_madd_epi16(a1, bb); \
             LDK_ADD2(c0##jj, t0); LDK_ADD2(c1##jj, t1);                           \
         }
-        LDK_STEP2(0) LDK_STEP2(1) LDK_STEP2(2) LDK_STEP2(3)
+#define LDK_PAIR(qq)                                                              \
+        {                                                                         \
+            const size_t o = (qq) * 32;                                           \
+            const int32_t* b = reinterpret_cast<const int32_t*>(B + o);           \
+            __m256i a0 = _mm256_load_si256((const __m256i*)(A + o));              \
+            __m256i a1 = _mm256_load_si256((const __m256i*)(A + o + 16));         \
+            LDK_STEP2(0) LDK_STEP2(1) LDK_STEP2(2) LDK_STEP2(3)                   \
+        }
+    // the kernel is issue-bound (24 uops per sample pair): four pairs per loop iteration save most of the loop's own uops
+    size_t q = 0;
+    for (; q + 4 <= nq; q += 4) { LDK_PAIR(q) LDK_PAIR(q + 1) LDK_PAIR(q + 2) LDK_PAIR(q + 3) }
+    for (; q < nq; q++) LDK_PAIR(q)
+#undef LDK_PAIR
 #undef LDK_STEP2
 #undef LDK_ADD2
-    }
 #define acc(c, jj, half) avx2_acc(c, L + (jj) * ldL + (half) * 8)
     acc(c00, 0, 0); acc(c01, 1, 0); acc(c02, 2, 0); acc(c03, 3, 0);
     acc(c10, 0, 1); acc(c11, 1, 1); acc(c12, 2, 1); acc(c13, 3, 1);
@@ -136,18 +200,21 @@ static void dense_scalar(int IP, const int16_t* A, size_t pstride, const int16_t
 
 using DenseFn = void (*)(int, const int16_t*, size_t, const int16_t*, size_t, int64_t*, size_t);
 
-static inline bool cpu_vnni() {
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vnni");
-}
-static inline bool cpu_avx2() { __builtin_cpu_init(); return __builtin_cpu_supports("avx2"); }
+// the CPU's features from CPUID (cpu.hpp), not __builtin_cpu_supports (always false in a Zig/clang build)
+static inline bool cpu_vnni() { return cpu().avx512bw && cpu().avx512vnni; }
+static inline bool cpu_avx2() { return cpu().avx2; }
+static inline bool cpu_bw() { return cpu().avx512bw; }
 
-// FASTLD_KERNEL=avx2|scalar forces a slower kernel (testing)
+// FASTLD_KERNEL=avx512bw|avx2|scalar forces a kernel; the dense kernels: VNNI -> AVX-512BW -> AVX2 -> scalar. On a
+// Xeon Gold 6126 (AVX-512BW, no VNNI) the AVX-512BW kernel computed a 36,000-SNP region 15% faster than AVX2, with the
+// same bytes (golden.sh 626 of 626 there).
 static inline DenseFn pick_dense(const char** name) {
     const char* force = getenv("FASTLD_KERNEL");
     if (force && !strcmp(force, "scalar")) { *name = "scalar"; return dense_scalar; }
     if (force && !strcmp(force, "avx2") && cpu_avx2()) { *name = "AVX2"; return dense_avx2; }
+    if (force && !strcmp(force, "avx512bw") && cpu_bw()) { *name = "AVX-512BW"; return dense_bw; }
     if (cpu_vnni()) { *name = "AVX-512 VNNI"; return dense_vnni; }
+    if (cpu_bw()) { *name = "AVX-512BW"; return dense_bw; }
     if (cpu_avx2()) { *name = "AVX2"; return dense_avx2; }
     *name = "scalar"; return dense_scalar;
 }
@@ -433,7 +500,7 @@ static void bits_tile22m_vpopcnt(const uint64_t* const p1i[2], const uint64_t* c
 }
 
 using BitsFn = void (*)(const BitArgs&, bool);
-static inline bool cpu_vpopcnt() { __builtin_cpu_init(); return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vpopcntdq"); }
+static inline bool cpu_vpopcnt() { return cpu().avx512vpopcntdq; }
 static inline BitsFn pick_bits(const char** name) {
     const char* force = getenv("FASTLD_KERNEL");
     if (force && !strcmp(force, "scalar")) { *name = "scalar popcnt"; return bits_scalar; }
@@ -503,11 +570,10 @@ static void pack_planes_scalar(const int32_t* k, const uint8_t* miss, size_t n, 
 }
 using PackFn = void (*)(const int32_t*, const uint8_t*, size_t, int32_t, uint64_t*, uint64_t*, uint64_t*);
 static inline PackFn pick_pack() {
-    __builtin_cpu_init();
     const char* force = getenv("FASTLD_KERNEL");
     if (force && !strcmp(force, "scalar")) return pack_planes_scalar;
     if (force && !strcmp(force, "avx2") && cpu_avx2()) return pack_planes_avx2;
-    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) return pack_planes_avx512;
+    if (cpu().avx512bw) return pack_planes_avx512;
     if (cpu_avx2()) return pack_planes_avx2;
     return pack_planes_scalar;
 }
@@ -515,12 +581,16 @@ static inline PackFn pick_pack() {
 static inline std::string compiled_kernels() {
     std::string s = "dense int16: AVX-512 VNNI";
     s += cpu_vnni() ? " (usable on this CPU)" : " (not usable on this CPU)";
+    s += ", AVX-512BW"; s += cpu_bw() ? " (usable)" : " (not usable)";
     s += ", AVX2"; s += cpu_avx2() ? " (usable)" : " (not usable)";
     s += ", scalar (usable)";
-    s += "; dense x sparse: same set";
+    s += "; dense x sparse: AVX-512 VNNI, AVX2, scalar";
     s += "; hard-call bit planes: AVX-512 VPOPCNTDQ"; s += cpu_vpopcnt() ? " (usable)" : " (not usable)";
     s += ", AVX2"; s += cpu_avx2() ? " (usable)" : " (not usable)";
     s += ", scalar popcnt (usable)";
+    s += "; 8-bit BGEN decoding: x86-64-v4"; s += cpu().v4 ? " (usable)" : " (not usable)";
+    s += ", AVX2"; s += cpu_avx2() ? " (usable)" : " (not usable)";
+    s += ", x86-64-v2 (usable)";
     return s;
 }
 

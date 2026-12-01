@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "common.hpp"
+#include "cpu.hpp"
 
 // opt-in profiling (FASTLD_PROFILE): seconds per decode stage, summed over threads
 double g_prof_inflate = 0, g_prof_emit = 0, g_prof_finish = 0;
@@ -24,17 +25,24 @@ static void pread_all(int fd, void* buf, size_t n, uint64_t off, const string& f
     }
 }
 
-// 8-bit unphased/phased fast path, all samples included: k = twice - ca*a - b, 0 where missing.
-// Returns non-zero if some observed probability is not 0 or den. Branch-free so it vectorises;
-// cloned for AVX-512BW / AVX2 with run-time dispatch (the binary itself needs only x86-64-v2).
+// The 8-bit loops below are compiled three times, for x86-64-v4 (AVX-512), AVX2 and the binary's own x86-64-v2, and
+// the best version the CPU runs is chosen once from CPUID (cpu.hpp; target_clones relied on the runtime library's CPU
+// table, empty in a Zig/clang build). FASTLD_KERNEL=avx2|scalar picks a lower version, for the tests. Every version
+// gives the same integers.
+template <class F> static F pick_clone(F v4, F avx2, F v2) {
+    const char* force = getenv("FASTLD_KERNEL");
+    if (force && !strcmp(force, "scalar")) return v2;
+    if (ldk::cpu().v4 && !(force && !strcmp(force, "avx2"))) return v4;
+    return ldk::cpu().avx2 ? avx2 : v2;
+}
+
 // 8-bit fast path, all samples included: k = twice - ca*a - b, 0 where missing; also the exact
 // sums over observed samples (sx, sxx), the missing count and the counts of k == 0 / k == 2den.
-// Returns non-zero if some observed probability is not 0 or den. Branch-free so it vectorises;
-// cloned for x86-64-v4 / AVX2 with run-time dispatch (the binary itself needs only x86-64-v2).
+// Returns non-zero if some observed probability is not 0 or den. Branch-free so it vectorises.
 struct Emit8 { int64_t sx, sxx, pv; uint32_t nm, c0, c2, bad; };
-__attribute__((target_clones("arch=x86-64-v4", "avx2", "default")))
-static Emit8 emit8_all(const uint8_t* __restrict pr, const uint8_t* __restrict ploidy, size_t n, int32_t twice, int32_t ca,
-                       int32_t den, int32_t* __restrict k, uint8_t* __restrict m) {
+__attribute__((always_inline)) static inline Emit8 emit8_body(const uint8_t* __restrict pr, const uint8_t* __restrict ploidy, size_t n,
+                                                              int32_t twice, int32_t ca, int32_t den, int32_t* __restrict k,
+                                                              uint8_t* __restrict m) {
     uint32_t bad = 0, nm = 0, c0 = 0, c2 = 0;
     int64_t sx = 0, sxx = 0, pv = 0;
     const int32_t ph = ca == 1;                          // phased: a, b are the two haplotypes' allele1 probabilities
@@ -56,6 +64,34 @@ static Emit8 emit8_all(const uint8_t* __restrict pr, const uint8_t* __restrict p
     }
     return {sx, sxx, pv, nm, c0, c2, bad};
 }
+#define EMIT8_ARGS const uint8_t* __restrict pr, const uint8_t* __restrict ploidy, size_t n, int32_t twice, int32_t ca, \
+                   int32_t den, int32_t* __restrict k, uint8_t* __restrict m
+__attribute__((target("arch=x86-64-v4"))) static Emit8 emit8_v4(EMIT8_ARGS) { return emit8_body(pr, ploidy, n, twice, ca, den, k, m); }
+__attribute__((target("avx2"))) static Emit8 emit8_avx2(EMIT8_ARGS) { return emit8_body(pr, ploidy, n, twice, ca, den, k, m); }
+static Emit8 emit8_v2(EMIT8_ARGS) { return emit8_body(pr, ploidy, n, twice, ca, den, k, m); }
+static Emit8 emit8_all(EMIT8_ARGS) {
+    static const auto f = pick_clone(emit8_v4, emit8_avx2, emit8_v2);
+    return f(pr, ploidy, n, twice, ca, den, k, m);
+}
+#undef EMIT8_ARGS
+
+// numerators only (re-decodes): k = twice - ca*a - b, 0 where missing
+__attribute__((always_inline)) static inline void emit8_k_body(const uint8_t* __restrict pr, const uint8_t* __restrict ploidy, size_t n,
+                                                               int32_t twice, int32_t ca, int32_t* __restrict k) {
+    for (size_t i = 0; i < n; i++) {
+        const int32_t keep = int32_t(ploidy[i] >> 7) - 1;   // all ones if observed, 0 if missing
+        k[i] = (twice - ca * int32_t(pr[2 * i]) - int32_t(pr[2 * i + 1])) & keep;
+    }
+}
+#define EMIT8K_ARGS const uint8_t* __restrict pr, const uint8_t* __restrict ploidy, size_t n, int32_t twice, int32_t ca, int32_t* __restrict k
+__attribute__((target("arch=x86-64-v4"))) static void emit8_k_v4(EMIT8K_ARGS) { emit8_k_body(pr, ploidy, n, twice, ca, k); }
+__attribute__((target("avx2"))) static void emit8_k_avx2(EMIT8K_ARGS) { emit8_k_body(pr, ploidy, n, twice, ca, k); }
+static void emit8_k_v2(EMIT8K_ARGS) { emit8_k_body(pr, ploidy, n, twice, ca, k); }
+static void emit8_k(EMIT8K_ARGS) {
+    static const auto f = pick_clone(emit8_k_v4, emit8_k_avx2, emit8_k_v2);
+    f(pr, ploidy, n, twice, ca, k);
+}
+#undef EMIT8K_ARGS
 
 struct BgenCtx {
     vector<uint8_t> raw, unz;
@@ -83,7 +119,9 @@ public:
         return {reinterpret_cast<ThreadCtx*>(c), [](ThreadCtx* p) { delete reinterpret_cast<BgenCtx*>(p); }};
     }
     void read_header();
-    void decode(size_t j, Var& v, ThreadCtx* ctx) const override;
+    void decode(size_t j, Var& v, ThreadCtx* ctx) const override { decode_impl(j, v, ctx, false); }
+    void decode_k(size_t j, Var& v, ThreadCtx* ctx) const override { decode_impl(j, v, ctx, true); }
+    void decode_impl(size_t j, Var& v, ThreadCtx* ctx, bool k_only) const;
 };
 
 void BgenSource::read_header() {
@@ -129,7 +167,7 @@ struct Cur {
     void skip(size_t n) { need(n); p += n; }
 };
 
-void BgenSource::decode(size_t j, Var& v, ThreadCtx* tctx) const {
+void BgenSource::decode_impl(size_t j, Var& v, ThreadCtx* tctx, bool k_only) const {
     BgenCtx& c = *reinterpret_cast<BgenCtx*>(tctx);
     const Snp& s = (*snps)[j];
     if (s.off < 0 || s.size <= 0 || uint64_t(s.off) + uint64_t(s.size) > fsize)
@@ -184,6 +222,26 @@ void BgenSource::decode(size_t j, Var& v, ThreadCtx* tctx) const {
     int32_t* kk = v.k.data(); uint8_t* mm = v.miss.data();
     const bool all = incl.empty();
     const uint32_t* inc = incl.data();
+    if (k_only && (B == 8 || B == 16)) {   // re-decode: the numerators only (no sums, posterior variances, hard-call scan)
+        if (B == 8 && all) emit8_k(pr, ploidy, n, twice, ca, kk);
+        else if (B == 8)
+            for (size_t o = 0; o < n; o++) {
+                const size_t i = inc[o];
+                kk[o] = (ploidy[i] >> 7) ? 0 : twice - ca * int32_t(pr[2 * i]) - int32_t(pr[2 * i + 1]);
+            }
+        else
+            for (size_t o = 0; o < n; o++) {
+                const size_t i = all ? o : inc[o];
+                uint16_t a16, b16; memcpy(&a16, pr + 4 * i, 2); memcpy(&b16, pr + 4 * i + 2, 2);
+                kk[o] = (ploidy[i] >> 7) ? 0 : twice - ca * int32_t(a16) - int32_t(b16);
+            }
+        v.den = den; v.bits = B;
+        if (g_prof) {
+#pragma omp atomic
+            g_prof_inflate += tp1 - tp0;
+        }
+        return;
+    }
     uint32_t bad = 0;  // OR of "probability not in {0, den}" over observed samples
     // each observed sample's posterior genotype variance, den^2 units (IMPUTE's info): unphased
     // den (4den - 4P(11) - 3P(12)) - k^2, phased h1 (den - h1) + h2 (den - h2); exact in int64 per sample
